@@ -219,6 +219,7 @@ impl Ground {
         scale: f64,
         ground_level: i32,
         min_ground_level: i32,
+        bathymetry_max_depth: i32,
         disable_height_limit: bool,
         extended_max_y: i32,
         aws_only_elevation: bool,
@@ -256,7 +257,8 @@ impl Ground {
             let carve_floor = match &land_cover {
                 Some(lc) => {
                     let max_depth =
-                        crate::water_depth::estimate_max_carve_depth(&lc.grid, world_w, world_h);
+                        crate::water_depth::estimate_max_carve_depth(&lc.grid, world_w, world_h)
+                            .max(bathymetry_max_depth);
                     crate::world_editor::min_y() + max_depth + 2
                 }
                 None => crate::world_editor::min_y(),
@@ -1008,6 +1010,7 @@ pub fn generate_ground_data(args: &Args, bbox: LLBBox) -> Ground {
             args.scale,
             args.ground_level,
             min_ground_level_for(args),
+            bathymetry_max_depth(args),
             args.disable_height_limit,
             extended_max_y_for(args),
             args.aws_only_elevation,
@@ -1018,7 +1021,7 @@ pub fn generate_ground_data(args: &Args, bbox: LLBBox) -> Ground {
         // The scaler may have sunk the base to reach the extended floor. The bedrock plane and
         // the out-of-bbox filler chunks both key off that base, so pin them to it now.
         crate::world_editor::set_base_chunk_y(ground.base_level());
-        crate::world_editor::set_terrain_floor_y(ground.base_level());
+        set_generation_floor(args, ground.base_level());
         // A grass plane around a lunar crater would be the most visible thing in it.
         crate::world_editor::set_base_chunk_block(filler_block_for(args.body));
         if args.debug {
@@ -1032,9 +1035,33 @@ pub fn generate_ground_data(args: &Args, bbox: LLBBox) -> Ground {
     let ground =
         Ground::new_flat_with_land_cover(&bbox, args.scale, args.ground_level, args.canopy_height);
     crate::world_editor::set_base_chunk_y(ground.base_level());
-    crate::world_editor::set_terrain_floor_y(ground.base_level());
+    set_generation_floor(args, ground.base_level());
     crate::world_editor::set_base_chunk_block(filler_block_for(args.body));
     ground
+}
+
+/// Reserve the full representable J-EGG500 carve range before scaling the DEM.
+fn bathymetry_max_depth(args: &Args) -> i32 {
+    if !args.bathymetry_configured() {
+        return 0;
+    }
+    let compression = if args.linear_water_depth {
+        crate::water_depth::DepthCompression::linear_with_scale(args.water_depth_scale)
+    } else {
+        crate::water_depth::DepthCompression::nonlinear_with_scale(args.water_depth_scale)
+    };
+    i32::from(compression.compress_meters(f32::MAX))
+}
+
+/// In a bathymetry world the bedrock plane must not sit above a carved seabed.
+/// Fill down to the actual dimension floor, not just the thin terrain shell.
+fn set_generation_floor(args: &Args, base: i32) {
+    let floor_base = if args.bathymetry_configured() {
+        crate::world_editor::min_y()
+    } else {
+        base
+    };
+    crate::world_editor::set_terrain_floor_y(floor_base);
 }
 
 /// Surface block for the out-of-bbox filler plane that borders the world.
@@ -1105,6 +1132,35 @@ mod tests {
     use super::*;
     use crate::coordinate_system::cartesian::XZPoint;
     use crate::elevation_data::ElevationData;
+
+    #[test]
+    fn bathymetry_reservation_tracks_depth_scale() {
+        use clap::Parser;
+        let args = |extra: &[&str]| {
+            let mut cmd = vec!["arnis", "--output-dir", ".", "--bbox", "1,2,3,4"];
+            cmd.extend_from_slice(extra);
+            Args::parse_from(cmd)
+        };
+        let no_data = args(&[]);
+        assert_eq!(bathymetry_max_depth(&no_data), 0);
+        assert!(!no_data.solid_ground());
+        let normal = args(&["--jegg500-dir", "./jegg500"]);
+        assert_eq!(bathymetry_max_depth(&normal), 120);
+        assert!(normal.solid_ground());
+        let deep = args(&["--jegg500-dir", "./jegg500", "--water-depth-scale", "5.0"]);
+        assert_eq!(bathymetry_max_depth(&deep), 255);
+        let half = args(&[
+            "--jegg500-dir",
+            "./jegg500",
+            "--linear-water-depth",
+            "--water-depth-scale",
+            "0.5",
+        ]);
+        assert_eq!(bathymetry_max_depth(&half), 128);
+        let disabled = args(&["--jegg500-dir", "./jegg500", "--no-jegg500-bathymetry"]);
+        assert_eq!(bathymetry_max_depth(&disabled), 0);
+        assert!(!disabled.solid_ground());
+    }
 
     fn ground_with(heights: Vec<Vec<f32>>) -> Ground {
         let h = heights.len();
