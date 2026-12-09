@@ -735,14 +735,29 @@ pub fn generate_world_with_options(
     } else {
         fallback_water_field()
     };
-    let big_water_field = big_water_field.with_underwater_detail(args.underwater_detail);
+    let datum = args
+        .bathymetry_configured()
+        .then_some(crate::ground::BATHYMETRY_SEA_LEVEL_Y);
+    let big_water_field = big_water_field
+        .with_underwater_detail(args.underwater_detail)
+        .with_sea_datum(datum);
     if args.bathymetry_configured() {
         let (cells, max_depth) = big_water_field.bathymetry_stats();
+        let sea = crate::ground::BATHYMETRY_SEA_LEVEL_Y;
+        let floor = crate::world_editor::terrain_floor_y();
+        let capacity = (sea - floor - 1).max(0);
         println!(
-            "J-EGG500: {cells} water cells with measured depth, maximum requested carve {max_depth} blocks; terrain base Y={}, bedrock Y={}",
-            ground.base_level(),
-            crate::world_editor::terrain_floor_y()
+            "J-EGG500: {cells} water cells with measured depth, maximum requested depth {max_depth} blocks; sea datum Y={sea}, terrain base Y={}, bedrock Y={floor}, available depth={capacity}",
+            ground.base_level()
         );
+        if i32::from(max_depth) > capacity {
+            eprintln!(
+                "Warning: J-EGG500 depth is clipped by the dimension floor: {max_depth} requested, {capacity} available. Enable Java extended height or reduce the depth scale."
+            );
+        }
+        if cells == 0 {
+            eprintln!("Warning: no J-EGG500 depths were applied to the water mask.");
+        }
     }
     // Resolved once here: a body spanning many tiles must not be measured per tile.
     let still_surfaces = water_areas::prescan_still_surfaces(&elements, &ground, &xzbbox);

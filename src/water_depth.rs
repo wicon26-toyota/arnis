@@ -18,9 +18,9 @@ const SHOAL_DT_UNITS: u16 = 9;
 /// Chamfer-distance saturation cap for the legacy shoreline-derived field.
 const DT_MAX: u8 = u8::MAX;
 
-/// Maximum representable water carve depth, in blocks. The legacy mask-based
-/// fallback still tops out at 6; bathymetry overrides may use the full u8 range.
-const MAX_WATER_DEPTH: i32 = u8::MAX as i32;
+/// Requested depth fits in a u16 and the full Java extended dimension.
+/// Actual placement is additionally limited by the world's bedrock plane.
+const MAX_WATER_DEPTH: i32 = 4062;
 
 /// Cap on water sub-rect cells (bounds memory, keeps u32 indices valid); ~1000 km².
 const MAX_WATER_FIELD_CELLS: usize = 1_000_000_000;
@@ -81,9 +81,10 @@ fn for_each_neighbor(idx: usize, w: usize, h: usize, mut f: impl FnMut(usize)) {
 pub struct BigWaterField {
     /// Legacy shoreline-distance depth, nibble-packed (0..=6).
     depth: Vec<u8>,
-    /// Optional real-world bathymetry depth after compression, one byte per cell.
+    /// Optional real-world bathymetry depth after compression, two bytes per cell.
     /// A zero entry means that no usable bathymetry sample was available there.
-    bathymetry_depth_blocks: Option<Vec<u8>>,
+    bathymetry_depth_blocks: Option<Vec<u16>>,
+    sea_datum_y: Option<i32>,
     width: usize,
     height: usize,
     min_x: i32,
@@ -98,6 +99,7 @@ impl BigWaterField {
         Self {
             depth: Vec::new(),
             bathymetry_depth_blocks: None,
+            sea_datum_y: None,
             width: 0,
             height: 0,
             min_x: 0,
@@ -123,8 +125,20 @@ impl BigWaterField {
         Some(lz as usize * self.width + lx as usize)
     }
 
+    /// Use a fixed sea datum for measured seabeds; local DEM water surfaces may vary.
+    pub(crate) fn with_sea_datum(mut self, datum: Option<i32>) -> Self {
+        self.sea_datum_y = datum;
+        self
+    }
+
+    fn measured_depth_at(&self, x: i32, z: i32) -> Option<i32> {
+        let index = self.local_idx(x, z)?;
+        let depth = *self.bathymetry_depth_blocks.as_ref()?.get(index)?;
+        (depth > 0).then_some(i32::from(depth))
+    }
+
     /// Number of cells with a measured depth and their largest requested carve.
-    pub(crate) fn bathymetry_stats(&self) -> (usize, u8) {
+    pub(crate) fn bathymetry_stats(&self) -> (usize, u16) {
         self.bathymetry_depth_blocks
             .as_deref()
             .unwrap_or_default()
@@ -156,7 +170,7 @@ impl BigWaterField {
     pub fn body_max_7x7(&self, x: i32, z: i32) -> i32 {
         let mut m = 0;
         // Scan the whole window: bathymetry depths can exceed the legacy
-        // shoreline cap, and MAX_WATER_DEPTH is only the u8 storage limit.
+        // shoreline cap, and MAX_WATER_DEPTH is only the requested-depth limit.
         for dz in -3..=3 {
             for dx in -3..=3 {
                 m = m.max(self.depth_at(x + dx, z + dz));
@@ -190,8 +204,8 @@ pub enum BathymetryInterpolation {
     Nearest,
     /// Bilinearly interpolate between cell centres. Smooths the lattice into a
     /// continuous surface while preserving the sampled value at each centre.
-    /// Missing corners count as the shallow fallback (0 m), so the data edge
-    /// ramps down into the flat water instead of ending in a vertical step.
+    /// Missing corners are excluded and the remaining weights renormalized.
+    /// A wholly missing neighbourhood still uses the configured fallback.
     #[default]
     Bilinear,
 }
@@ -205,10 +219,9 @@ pub enum BathymetryInterpolation {
 ///
 /// Samples are addressed by their cell centres. Bilinear interpolation therefore
 /// returns exactly the stored value at a cell centre and a weighted blend on the
-/// boundary between cells. Missing corners count as 0 m (the shallow fallback),
-/// so a data edge fades into the flat water instead of ending in a hard square
-/// step. A neighbourhood where every non-zero-weight corner is missing returns
-/// `None` and keeps the fallback water field.
+/// boundary between cells. Missing corners are not zero-depth measurements:
+/// their weights are excluded. A neighbourhood with no valid weighted sample
+/// returns `None` and keeps the configured fallback water field.
 ///
 /// This type deliberately does not parse J-EGG500/JHA files or perform geographic
 /// projection. Convert source coordinates into this world-aligned grid in the
@@ -411,7 +424,6 @@ impl BathymetryGrid {
 
         let mut sum = 0.0;
         let mut weight_sum = 0.0;
-        let mut any_valid = false;
         for (dx, dz, weight) in [
             (0, 0, (1.0 - tx) * (1.0 - tz)),
             (1, 0, tx * (1.0 - tz)),
@@ -421,19 +433,16 @@ impl BathymetryGrid {
             if weight <= 0.0 {
                 continue;
             }
-            weight_sum += weight;
             let gx = (x0 + dx).clamp(0, self.width as isize - 1) as usize;
             let gz = (z0 + dz).clamp(0, self.height as isize - 1) as usize;
             if let Some(value) = self.depth_value(gx, gz) {
-                // Missing corners intentionally contribute 0 m instead of
-                // being dropped: this is what creates the shallow ramp at the
-                // edge of a partial J-EGG500 dataset.
+                // Missing data is not a zero-depth measurement.
                 sum += f64::from(value) * weight;
-                any_valid = true;
+                weight_sum += weight;
             }
         }
 
-        (any_valid && weight_sum > 0.0).then(|| (sum / weight_sum) as f32)
+        (weight_sum > 0.0).then(|| (sum / weight_sum) as f32)
     }
 }
 
@@ -460,9 +469,9 @@ impl Default for NonlinearDepthCompression {
 }
 
 impl NonlinearDepthCompression {
-    /// Compresses positive water depth in metres to a Minecraft block count.
+    /// Compresses positive water depth in metres to an unrounded block count.
     #[inline]
-    pub fn compress_meters(self, depth_m: f32) -> u8 {
+    fn unrounded_blocks(self, depth_m: f32) -> f64 {
         if !depth_m.is_finite()
             || depth_m <= 0.0
             || !self.knee_m.is_finite()
@@ -471,10 +480,21 @@ impl NonlinearDepthCompression {
             || self.blocks_per_log_unit <= 0.0
             || self.max_blocks == 0
         {
-            return 0;
+            return 0.0;
         }
-        let blocks = self.blocks_per_log_unit * (1.0 + depth_m / self.knee_m).ln();
-        (blocks.round().clamp(1.0, f32::from(self.max_blocks))) as u8
+        let blocks = f64::from(self.blocks_per_log_unit)
+            * (f64::from(depth_m) / f64::from(self.knee_m)).ln_1p();
+        blocks.min(f64::from(self.max_blocks))
+    }
+
+    #[allow(dead_code)]
+    pub fn compress_meters(self, depth_m: f32) -> u8 {
+        let blocks = self.unrounded_blocks(depth_m);
+        if blocks <= 0.0 {
+            0
+        } else {
+            blocks.round().clamp(1.0, f64::from(self.max_blocks)) as u8
+        }
     }
 }
 
@@ -482,7 +502,7 @@ impl NonlinearDepthCompression {
 ///
 /// The default is [`NonlinearDepthCompression`], which keeps shallow waters
 /// readable while compressing deep ocean. [`DepthCompression::linear`] instead
-/// maps 1 metre of depth to 1 block per scale unit, capped at the `u8` storage
+/// maps 1 metre of depth to 1 block per scale unit, capped by the requested-depth
 /// limit; the world floor can cap it further when the column is carved.
 #[derive(Clone, Copy, Debug)]
 pub enum DepthCompression {
@@ -492,7 +512,7 @@ pub enum DepthCompression {
         scale: f64,
     },
     Linear {
-        max_blocks: u8,
+        max_blocks: u16,
         /// Multiplier applied to the real depth in metres (1.0 = 1 m = 1 block).
         scale: f64,
     },
@@ -514,12 +534,12 @@ impl From<NonlinearDepthCompression> for DepthCompression {
 }
 
 impl DepthCompression {
-    /// One metre of real depth becomes one block per scale unit, up to the `u8`
-    /// storage limit.
+    /// One metre of real depth becomes one block per scale unit, up to the
+    /// requested-depth limit.
     #[allow(dead_code)]
     pub const fn linear() -> Self {
         Self::Linear {
-            max_blocks: u8::MAX,
+            max_blocks: MAX_WATER_DEPTH as u16,
             scale: 1.0,
         }
     }
@@ -527,7 +547,7 @@ impl DepthCompression {
     /// Linear mapping with a custom depth scale.
     pub fn linear_with_scale(scale: f64) -> Self {
         Self::Linear {
-            max_blocks: u8::MAX,
+            max_blocks: MAX_WATER_DEPTH as u16,
             scale,
         }
     }
@@ -540,37 +560,30 @@ impl DepthCompression {
         }
     }
 
-    /// Maps positive water depth in metres to a Minecraft block count.
+    /// Maps metres to blocks, scaling before integer rounding.
     #[inline]
-    pub fn compress_meters(self, depth_m: f32) -> u8 {
-        match self {
-            Self::Nonlinear { params, scale } => {
-                let base = f64::from(params.compress_meters(depth_m));
-                if base <= 0.0 || !scale.is_finite() || scale <= 0.0 {
-                    return 0;
-                }
-                let max_blocks = (f64::from(params.max_blocks) * scale)
-                    .round()
-                    .clamp(1.0, f64::from(u8::MAX)) as u8;
-                (base * scale).round().clamp(1.0, f64::from(max_blocks)) as u8
-            }
-            Self::Linear { max_blocks, scale } => {
-                if !depth_m.is_finite()
-                    || depth_m <= 0.0
-                    || max_blocks == 0
-                    || !scale.is_finite()
-                    || scale <= 0.0
-                {
-                    return 0;
-                }
-                let max_blocks_scaled = (f64::from(max_blocks) * scale)
-                    .round()
-                    .clamp(1.0, f64::from(u8::MAX)) as u8;
-                (f64::from(depth_m) * scale)
-                    .round()
-                    .clamp(1.0, f64::from(max_blocks_scaled)) as u8
-            }
+    pub fn compress_meters(self, depth_m: f32) -> u16 {
+        let (blocks, scale, limit) = match self {
+            Self::Nonlinear { params, scale } => (
+                params.unrounded_blocks(depth_m),
+                scale,
+                (f64::from(params.max_blocks) * scale).min(f64::from(MAX_WATER_DEPTH)),
+            ),
+            Self::Linear { max_blocks, scale } => (
+                f64::from(depth_m),
+                scale,
+                f64::from(max_blocks).min(f64::from(MAX_WATER_DEPTH)),
+            ),
+        };
+        if !blocks.is_finite()
+            || blocks <= 0.0
+            || !scale.is_finite()
+            || scale <= 0.0
+            || limit <= 0.0
+        {
+            return 0;
         }
+        (blocks * scale).round().clamp(1.0, limit.max(1.0).round()) as u16
     }
 }
 
@@ -689,6 +702,7 @@ pub fn compute_big_water_field(ground: &Ground, xzbbox: &XZBBox) -> BigWaterFiel
     BigWaterField {
         depth,
         bathymetry_depth_blocks: None,
+        sea_datum_y: None,
         width: sw,
         height: sh,
         min_x: smin_x,
@@ -707,6 +721,7 @@ pub fn compute_big_water_field_without_legacy(ground: &Ground, xzbbox: &XZBBox) 
     BigWaterField {
         depth: vec![0u8; (width * height).div_ceil(2)],
         bathymetry_depth_blocks: None,
+        sea_datum_y: None,
         width,
         height,
         min_x,
@@ -756,10 +771,14 @@ fn apply_bathymetry_overrides(
         _ => return,
     };
 
-    let mut overrides = vec![0u8; total];
+    let mut overrides = vec![0u16; total];
     let off_x = xzbbox.min_x();
     let off_z = xzbbox.min_z();
     let mut any_override = false;
+    let mut water_cells = 0usize;
+    let mut applied_cells = 0usize;
+    let mut min_real_depth = f32::INFINITY;
+    let mut max_real_depth = f32::NEG_INFINITY;
     for lz in 0..field.height {
         let z = field.min_z + lz as i32;
         for lx in 0..field.width {
@@ -768,11 +787,15 @@ fn apply_bathymetry_overrides(
             if ground.cover_class(local) != LC_WATER {
                 continue;
             }
+            water_cells += 1;
             if let Some(depth_m) = bathymetry.sample_depth_m(x, z) {
                 let compressed = compression.compress_meters(depth_m);
                 if compressed > 0 {
                     overrides[lz * field.width + lx] = compressed;
                     any_override = true;
+                    applied_cells += 1;
+                    min_real_depth = min_real_depth.min(depth_m);
+                    max_real_depth = max_real_depth.max(depth_m);
                 }
             }
         }
@@ -780,6 +803,11 @@ fn apply_bathymetry_overrides(
 
     if any_override {
         field.bathymetry_depth_blocks = Some(overrides);
+        eprintln!(
+            "J-EGG500: {applied_cells}/{water_cells} water cells covered; interpolated depths {min_real_depth:.2}..{max_real_depth:.2} m"
+        );
+    } else {
+        eprintln!("J-EGG500: 0/{water_cells} water cells covered by bathymetry");
     }
 }
 
@@ -929,7 +957,16 @@ pub fn carve_water_column(
     if water_y <= floor {
         return;
     }
-    let depth = depth
+    // Measured depth is relative to the fixed sea datum. The legacy field
+    // counts extra blocks below the local water surface. Convert to its
+    // inclusive fill convention so DEM water-level noise cannot shift the bed.
+    let extra =
+        if let (Some(datum), Some(measured)) = (bwf.sea_datum_y, bwf.measured_depth_at(x, z)) {
+            measured - 1 + water_y - datum
+        } else {
+            depth
+        };
+    let depth = extra
         .clamp(0, MAX_WATER_DEPTH)
         .min((water_y - floor - 2).max(0));
     editor.fill_column_absolute(WATER, x, z, water_y - depth, water_y, false);
@@ -1388,7 +1425,7 @@ mod tests {
         assert_ne!(default, linear);
         assert_eq!(
             default,
-            NonlinearDepthCompression::default().compress_meters(100.0)
+            u16::from(NonlinearDepthCompression::default().compress_meters(100.0))
         );
     }
 
@@ -1401,7 +1438,11 @@ mod tests {
         assert_eq!(compression.compress_meters(10.0), 10);
         assert_eq!(compression.compress_meters(100.0), 100);
         assert_eq!(compression.compress_meters(255.0), 255);
-        assert_eq!(compression.compress_meters(1_000.0), u8::MAX);
+        assert_eq!(compression.compress_meters(1_000.0), 1000);
+        assert_eq!(
+            compression.compress_meters(100_000.0),
+            MAX_WATER_DEPTH as u16
+        );
         assert_eq!(compression.compress_meters(-1.0), 0);
         assert_eq!(compression.compress_meters(f32::NAN), 0);
         assert_eq!(compression.compress_meters(f32::INFINITY), 0);
@@ -1411,25 +1452,38 @@ mod tests {
     fn depth_compression_scale_exaggerates_and_compresses() {
         let linear_2x = DepthCompression::linear_with_scale(2.0);
         assert_eq!(linear_2x.compress_meters(10.0), 20);
-        assert_eq!(linear_2x.compress_meters(200.0), u8::MAX);
+        assert_eq!(linear_2x.compress_meters(200.0), 400);
+        assert_eq!(
+            DepthCompression::linear_with_scale(20.0).compress_meters(50.0),
+            1000
+        );
 
         let linear_half = DepthCompression::linear_with_scale(0.5);
         assert_eq!(linear_half.compress_meters(10.0), 5);
         assert_eq!(linear_half.compress_meters(1.0), 1);
 
         let nonlinear_2x = DepthCompression::nonlinear_with_scale(2.0);
-        let base = DepthCompression::default().compress_meters(100.0);
+        assert_eq!(nonlinear_2x.compress_meters(100.0), 44);
+        // Scaling before rounding avoids five- or twenty-block steps.
+        let profile = DepthCompression::nonlinear_with_scale(20.0);
+        assert_eq!(profile.compress_meters(1.0), 6);
+        assert_eq!(profile.compress_meters(2.0), 13);
         assert_eq!(
-            nonlinear_2x.compress_meters(100.0),
-            (base as u16 * 2).min(u8::MAX as u16) as u8
+            DepthCompression::nonlinear_with_scale(0.5).compress_meters(100.0),
+            11
         );
+    }
 
-        let nonlinear_half = DepthCompression::nonlinear_with_scale(0.5);
-        let base = DepthCompression::default().compress_meters(100.0);
-        assert_eq!(
-            nonlinear_half.compress_meters(100.0),
-            ((base as f64 * 0.5).round() as u8).max(1)
-        );
+    #[test]
+    fn scaled_bilinear_slope_keeps_order_above_255_blocks() {
+        let grid = BathymetryGrid::new(vec![10.0, 30.0, 50.0], 3, 1, 0, 0, 100).unwrap();
+        let scale = DepthCompression::linear_with_scale(20.0);
+        let values: Vec<u16> = (50..=250)
+            .map(|x| scale.compress_meters(grid.sample_depth_m(x, 50).unwrap()))
+            .collect();
+        assert_eq!(values[0], 200);
+        assert_eq!(values[200], 1000);
+        assert!(values.windows(2).all(|pair| pair[0] <= pair[1]));
     }
 
     #[test]
@@ -1468,25 +1522,25 @@ mod tests {
     }
 
     #[test]
-    fn bathymetry_bilinear_ramps_missing_corners_toward_shallow() {
+    fn bathymetry_bilinear_excludes_missing_corners() {
         let grid =
             BathymetryGrid::new(vec![10.0, f32::NAN, f32::NAN, 40.0], 2, 2, 0, 0, 10).unwrap();
         assert_eq!(grid.sample_depth_m(5, 5), Some(10.0));
         assert_eq!(grid.sample_depth_m(15, 15), Some(40.0));
         assert_eq!(
             grid.sample_depth_m(10, 10),
-            Some(12.5),
-            "two valid corners blend with two shallow missing corners"
+            Some(25.0),
+            "two valid corners blend without artificial zero-depth samples"
         );
         assert_eq!(
             grid.sample_depth_m(10, 5),
-            Some(5.0),
-            "the missing corner must pull the edge down to half the valid depth"
+            Some(10.0),
+            "a missing corner must not make a valid depth artificially shallow"
         );
         assert_eq!(
             grid.sample_depth_m(15, 10),
-            Some(20.0),
-            "the valid corner on the opposite side must still contribute"
+            Some(40.0),
+            "the valid corner on the opposite side keeps its depth"
         );
         assert_eq!(
             grid.sample_depth_m(15, 5),
@@ -1574,6 +1628,7 @@ mod tests {
         let bwf = BigWaterField {
             depth,
             bathymetry_depth_blocks: None,
+            sea_datum_y: None,
             width: 4,
             height: 4,
             min_x: 0,
@@ -1629,6 +1684,27 @@ mod tests {
         }
         for y in floor + 1..=water_y {
             assert_eq!(editor.get_block_absolute(1, y, 0), Some(STONE));
+        }
+    }
+
+    #[test]
+    fn measured_bed_uses_common_sea_datum_despite_surface_noise() {
+        use crate::element_processing::building_test_support::test_editor;
+
+        let _guard = crate::world_editor::FLOOR_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let bbox = XZBBox::rect_from_min_max(0, 0, 15, 15).unwrap();
+        let mut editor = test_editor(&bbox);
+        let road_mask = RoadMaskBitmap::new(&bbox);
+        let floor = terrain_floor_y().max(min_y());
+        let datum = floor + 40;
+        let mut field = detail_test_field(false).with_sea_datum(Some(datum));
+        field.bathymetry_depth_blocks = Some(vec![20; 16 * 16]);
+        for (x, water_y) in [(0, datum), (1, datum + 2)] {
+            carve_water_column(&mut editor, x, 0, water_y, 20, &road_mask, &field);
+            assert_eq!(editor.get_block_absolute(x, datum - 20, 0), Some(GRAVEL));
+            assert_eq!(editor.get_block_absolute(x, datum - 19, 0), Some(WATER));
         }
     }
 
@@ -1932,14 +2008,14 @@ mod water_field_traversal_tests {
     }
 
     #[test]
-    fn bathymetry_bilinear_ramps_data_edge_into_shallow_water() {
+    fn bathymetry_bilinear_preserves_data_until_all_corners_missing() {
         let side = 48usize;
         let bbox = XZBBox::rect_from_min_max(0, 0, side as i32 - 1, side as i32 - 1).unwrap();
         let ground = all_water_ground(side);
         let compression = NonlinearDepthCompression::default();
 
-        // Only the top-left quadrant has data; the rest is a missing-data
-        // shelf that must ramp up to the valid depth instead of stepping.
+        // Only the top-left quadrant has data. Missing data cannot be
+        // interpreted as a measured shallow shelf.
         let mut depths = vec![f32::NAN; 4];
         depths[0] = 50.0;
         let bathymetry = BathymetryGrid::new(depths, 2, 2, 0, 0, side / 2).unwrap();
@@ -1956,16 +2032,16 @@ mod water_field_traversal_tests {
         );
         assert_eq!(
             edge,
-            i32::from(compression.compress_meters(25.0)),
-            "the boundary must blend halfway toward the shallow fallback"
+            i32::from(compression.compress_meters(50.0)),
+            "the valid depth is retained up to the missing-data boundary"
         );
         assert_eq!(
             missing_center, 0,
             "an all-missing cell keeps the flat fallback"
         );
         assert!(
-            data_center > edge && edge > missing_center,
-            "expected a ramp from data to shallow water, got {data_center}, {edge}, {missing_center}"
+            data_center == edge && edge > missing_center,
+            "expected valid depth followed by explicit fallback, got {data_center}, {edge}, {missing_center}"
         );
     }
 

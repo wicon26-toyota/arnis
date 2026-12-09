@@ -57,8 +57,8 @@ pub enum JeggInterpolation {
     NearestCell,
     /// Bilinearly blend between adjacent J-EGG500 cell centres. This removes
     /// the 500 m terraces while still returning the measured value at each
-    /// cell centre. Missing neighbouring cells count as the shallow fallback,
-    /// so the edge of a partial dataset ramps down into flat water.
+    /// cell centre. Missing neighbouring cells are not zero-depth samples;
+    /// the valid weights are renormalized by the block-level interpolator.
     #[default]
     Bilinear,
 }
@@ -467,6 +467,16 @@ pub fn load_jegg500_for_bbox(
         cell_size_blocks,
     );
     let populated_cells = depth_m.iter().filter(|depth| depth.is_finite()).count();
+    let (min_depth, max_depth) = depth_m
+        .iter()
+        .copied()
+        .filter(|depth| depth.is_finite())
+        .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), depth| {
+            (lo.min(depth), hi.max(depth))
+        });
+    if populated_cells > 0 {
+        eprintln!("J-EGG500: rasterized source depths {min_depth:.2}..{max_depth:.2} m");
+    }
 
     let rotation_center_x = (source_xzbbox.min_x() + source_xzbbox.max_x()) as f64 / 2.0;
     let rotation_center_z = (source_xzbbox.min_z() + source_xzbbox.max_z()) as f64 / 2.0;

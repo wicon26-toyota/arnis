@@ -290,9 +290,9 @@ pub fn generate_ground_region(
                             .iter()
                             .copied()
                             .min()
-                            .unwrap_or(args.ground_level)
+                            .unwrap_or(ground.base_level())
                     } else {
-                        args.ground_level
+                        ground.base_level()
                     };
                     // Compare in i32: `as i8` on a section index below -128 wraps positive,
                     // which would pass the ordering check and stone-fill the whole column.
@@ -340,7 +340,7 @@ pub fn generate_ground_region(
                     let ground_y = if let Some(ref cache) = chunk_ground_cache {
                         cache.get(editor, x, z)
                     } else {
-                        args.ground_level
+                        ground.base_level()
                     };
 
                     let coord = XZPoint::new(x - xzbbox.min_x(), z - xzbbox.min_z());
@@ -403,10 +403,10 @@ pub fn generate_ground_region(
                             // mode every column has the same constant Y, so
                             // we skip the `editor.get_ground_level` fallback
                             // (road overrides in flat mode always resolve to
-                            // the same `args.ground_level` anyway).
+                            // the same `ground.base_level()` anyway).
                             let gy = match chunk_ground_cache {
                                 Some(ref cache) => cache.get(editor, wx, wz),
-                                None => args.ground_level,
+                                None => ground.base_level(),
                             };
                             for dy in 0..=2 {
                                 if editor.check_for_block_absolute(

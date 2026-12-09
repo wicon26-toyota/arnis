@@ -11,7 +11,7 @@ use crate::{
 };
 use postprocess::{
     apply_land_cover_repair, fill_nan_values, filter_elevation_outliers, repair_terrain_anomalies,
-    scale_to_minecraft,
+    scale_to_minecraft, scale_to_minecraft_at_sea_level, TERRAIN_HEIGHT_BUFFER,
 };
 use provider::{ElevationProvider, RawElevationGrid};
 use selector::select_provider;
@@ -36,8 +36,8 @@ pub struct ElevationData {
     pub(crate) world_width: usize,
     /// Height of the world in blocks (used for coordinate mapping)
     pub(crate) world_height: usize,
-    /// Affine params of the metre->Minecraft-Y scaling: minimum source height
-    /// in metres and the blocks-per-metre slope. Used to map a real-world
+    /// Affine params of the metre->Minecraft-Y scaling: reference source height
+    /// (normally the minimum, or zero for sea-anchored terrain) and blocks-per-metre slope. Used to map a real-world
     /// elevation (e.g. the snow line) to a Minecraft Y threshold.
     pub(crate) min_height_m: f64,
     pub(crate) blocks_per_meter: f64,
@@ -127,6 +127,7 @@ pub fn fetch_elevation_data(
     scale: f64,
     ground_level: i32,
     min_ground_level: i32,
+    sea_level_y: Option<i32>,
     disable_height_limit: bool,
     extended_max_y: i32,
     land_cover: Option<&mut LandCoverData>,
@@ -220,14 +221,25 @@ pub fn fetch_elevation_data(
     bench.mark("elev_landcover_repair");
     emit_gui_progress_update(16.0, "Processing elevation...");
 
-    let (mc_heights, min_height_m, blocks_per_meter, effective_ground_level) = scale_to_minecraft(
-        &height_grid,
-        scale,
-        ground_level,
-        min_ground_level,
-        disable_height_limit,
-        extended_max_y,
-    );
+    let (mc_heights, min_height_m, blocks_per_meter, effective_ground_level) =
+        if let Some(datum) = sea_level_y {
+            scale_to_minecraft_at_sea_level(
+                &height_grid,
+                scale,
+                crate::world_editor::min_y() + 2,
+                crate::world_editor::world_max_y() - TERRAIN_HEIGHT_BUFFER,
+                datum,
+            )
+        } else {
+            scale_to_minecraft(
+                &height_grid,
+                scale,
+                ground_level,
+                min_ground_level,
+                disable_height_limit,
+                extended_max_y,
+            )
+        };
     bench.mark("elev_scale_to_mc");
 
     // Log min/max block heights

@@ -219,7 +219,7 @@ impl Ground {
         scale: f64,
         ground_level: i32,
         min_ground_level: i32,
-        bathymetry_max_depth: i32,
+        sea_level_y: Option<i32>,
         disable_height_limit: bool,
         extended_max_y: i32,
         aws_only_elevation: bool,
@@ -257,13 +257,13 @@ impl Ground {
             let carve_floor = match &land_cover {
                 Some(lc) => {
                     let max_depth =
-                        crate::water_depth::estimate_max_carve_depth(&lc.grid, world_w, world_h)
-                            .max(bathymetry_max_depth);
+                        crate::water_depth::estimate_max_carve_depth(&lc.grid, world_w, world_h);
                     crate::world_editor::min_y() + max_depth + 2
                 }
                 None => crate::world_editor::min_y(),
             };
-            let water_floor = ground_level.max(carve_floor);
+            // Bathymetry never raises the sea datum to reserve underwater blocks.
+            let water_floor = sea_level_y.unwrap_or_else(|| ground_level.max(carve_floor));
             // The terrain may sink to reach an extended floor, but never below the carve floor:
             // water would otherwise be cut straight through the bedrock layer.
             let sink_floor = min_ground_level.max(carve_floor).min(water_floor);
@@ -280,6 +280,7 @@ impl Ground {
                 scale,
                 water_floor,
                 sink_floor,
+                sea_level_y,
                 disable_height_limit,
                 extended_max_y,
                 land_cover.as_mut(),
@@ -331,7 +332,7 @@ impl Ground {
                     Self {
                         elevation_enabled: false,
                         extended_ceiling: false,
-                        ground_level,
+                        ground_level: sea_level_y.unwrap_or(ground_level),
                         elevation_data: None,
                         land_cover: None,
                         canopy: None,
@@ -999,7 +1000,13 @@ impl Ground {
     }
 }
 
+/// Standard Minecraft sea level; exaggerated bathymetry extends downward, not upward.
+pub(crate) const BATHYMETRY_SEA_LEVEL_Y: i32 = 63;
+
 pub fn generate_ground_data(args: &Args, bbox: LLBBox) -> Ground {
+    let sea_level_y = args
+        .bathymetry_configured()
+        .then_some(BATHYMETRY_SEA_LEVEL_Y);
     // Cleared before the scaler publishes its own: in the GUI a previous run's terrain top
     // would misgrade this world's map preview.
     crate::world_editor::common::set_terrain_top_y(args.ground_level);
@@ -1010,7 +1017,7 @@ pub fn generate_ground_data(args: &Args, bbox: LLBBox) -> Ground {
             args.scale,
             args.ground_level,
             min_ground_level_for(args),
-            bathymetry_max_depth(args),
+            sea_level_y,
             args.disable_height_limit,
             extended_max_y_for(args),
             args.aws_only_elevation,
@@ -1032,25 +1039,16 @@ pub fn generate_ground_data(args: &Args, bbox: LLBBox) -> Ground {
         return ground;
     }
     println!("{} Fetching land cover...", "[3/7]".bold());
-    let ground =
-        Ground::new_flat_with_land_cover(&bbox, args.scale, args.ground_level, args.canopy_height);
+    let ground = Ground::new_flat_with_land_cover(
+        &bbox,
+        args.scale,
+        sea_level_y.unwrap_or(args.ground_level),
+        args.canopy_height,
+    );
     crate::world_editor::set_base_chunk_y(ground.base_level());
     set_generation_floor(args, ground.base_level());
     crate::world_editor::set_base_chunk_block(filler_block_for(args.body));
     ground
-}
-
-/// Reserve the full representable J-EGG500 carve range before scaling the DEM.
-fn bathymetry_max_depth(args: &Args) -> i32 {
-    if !args.bathymetry_configured() {
-        return 0;
-    }
-    let compression = if args.linear_water_depth {
-        crate::water_depth::DepthCompression::linear_with_scale(args.water_depth_scale)
-    } else {
-        crate::water_depth::DepthCompression::nonlinear_with_scale(args.water_depth_scale)
-    };
-    i32::from(compression.compress_meters(f32::MAX))
 }
 
 /// In a bathymetry world the bedrock plane must not sit above a carved seabed.
@@ -1134,32 +1132,25 @@ mod tests {
     use crate::elevation_data::ElevationData;
 
     #[test]
-    fn bathymetry_reservation_tracks_depth_scale() {
+    fn bathymetry_configuration_keeps_ground_solid() {
         use clap::Parser;
         let args = |extra: &[&str]| {
             let mut cmd = vec!["arnis", "--output-dir", ".", "--bbox", "1,2,3,4"];
             cmd.extend_from_slice(extra);
             Args::parse_from(cmd)
         };
-        let no_data = args(&[]);
-        assert_eq!(bathymetry_max_depth(&no_data), 0);
-        assert!(!no_data.solid_ground());
-        let normal = args(&["--jegg500-dir", "./jegg500"]);
-        assert_eq!(bathymetry_max_depth(&normal), 120);
-        assert!(normal.solid_ground());
-        let deep = args(&["--jegg500-dir", "./jegg500", "--water-depth-scale", "5.0"]);
-        assert_eq!(bathymetry_max_depth(&deep), 255);
-        let half = args(&[
-            "--jegg500-dir",
-            "./jegg500",
-            "--linear-water-depth",
-            "--water-depth-scale",
-            "0.5",
-        ]);
-        assert_eq!(bathymetry_max_depth(&half), 128);
-        let disabled = args(&["--jegg500-dir", "./jegg500", "--no-jegg500-bathymetry"]);
-        assert_eq!(bathymetry_max_depth(&disabled), 0);
-        assert!(!disabled.solid_ground());
+        assert!(!args(&[]).solid_ground());
+        for scale in ["1.0", "5.0", "20.0", "50.0"] {
+            let configured = args(&["--jegg500-dir", "./jegg500", "--water-depth-scale", scale]);
+            assert!(configured.solid_ground());
+            assert_eq!(
+                configured
+                    .bathymetry_configured()
+                    .then_some(BATHYMETRY_SEA_LEVEL_Y),
+                Some(63)
+            );
+        }
+        assert!(!args(&["--jegg500-dir", "./jegg500", "--no-jegg500-bathymetry"]).solid_ground());
     }
 
     fn ground_with(heights: Vec<Vec<f32>>) -> Ground {

@@ -1863,6 +1863,79 @@ pub fn scale_to_minecraft(
     (mc_heights, min_height, blocks_per_meter, ground_level)
 }
 
+/// Anchor real 0 m at sea_level_y. Compress relief only if the dimension
+/// bounds require it; the water depth multiplier never enters this mapping.
+pub(crate) fn scale_to_minecraft_at_sea_level(
+    heights: &[Vec<f64>],
+    scale: f64,
+    floor: i32,
+    ceiling: i32,
+    sea_level_y: i32,
+) -> (Vec<Vec<f64>>, f64, f64, i32) {
+    let datum = sea_level_y.clamp(floor, ceiling);
+    let (min_m, max_m) = heights
+        .par_iter()
+        .map(|row| {
+            row.iter()
+                .copied()
+                .filter(|h| h.is_finite())
+                .fold((0.0_f64, 0.0_f64), |(lo, hi), h| (lo.min(h), hi.max(h)))
+        })
+        .reduce(|| (0.0_f64, 0.0_f64), |(a, b), (c, d)| (a.min(c), b.max(d)));
+    let mut bpm = scale;
+    if max_m > 0.0 {
+        bpm = bpm.min(f64::from(ceiling - datum) / max_m);
+    }
+    if min_m < 0.0 {
+        bpm = bpm.min(f64::from(datum - floor) / -min_m);
+    }
+    let mc_heights = heights
+        .par_iter()
+        .map(|row| {
+            row.iter()
+                .map(|&h| {
+                    if h.is_finite() {
+                        (f64::from(datum) + h * bpm).clamp(f64::from(floor), f64::from(ceiling))
+                    } else {
+                        h
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    let top = (f64::from(datum) + max_m * bpm)
+        .clamp(f64::from(floor), f64::from(ceiling))
+        .round() as i32;
+    crate::world_editor::common::set_terrain_top_y(top);
+    eprintln!("Sea-anchored terrain: 0 m = Y{datum}, {bpm:.4} blocks/m, top Y{top}");
+    (mc_heights, 0.0, bpm, datum)
+}
+
+#[cfg(test)]
+mod sea_datum_tests {
+    use super::*;
+
+    #[test]
+    fn coastal_datum_stays_at_vanilla_sea_level() {
+        let dem = vec![vec![-5.0, 0.0, 10.0, 60.0]];
+        for floor in [-62, -2030] {
+            let (mc, reference, bpm, base) =
+                scale_to_minecraft_at_sea_level(&dem, 1.0, floor, 304, 63);
+            assert_eq!((reference, bpm, base), (0.0, 1.0, 63));
+            assert_eq!(mc[0], vec![58.0, 63.0, 73.0, 123.0]);
+        }
+    }
+
+    #[test]
+    fn extreme_relief_fits_without_shifting_sea_level() {
+        let dem = vec![vec![-500.0, 0.0, 5000.0]];
+        let (mc, _, _, base) = scale_to_minecraft_at_sea_level(&dem, 1.0, -62, 304, 63);
+        assert_eq!(base, 63);
+        assert_eq!(mc[0][1], 63.0);
+        assert!(mc[0][0] >= -62.0 && mc[0][2] <= 304.0);
+    }
+}
+
 #[cfg(test)]
 mod mask_blur_tests {
     use super::*;

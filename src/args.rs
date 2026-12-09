@@ -173,7 +173,7 @@ pub struct Args {
 
     /// Scale factor for J-EGG500 real water depth when carving the seabed.
     /// 1.0 keeps the default mapping (1 m = 1 block in linear mode, or the
-    /// default nonlinear curve). Values between 0.1 and 5.0 compress or
+    /// default nonlinear curve). Values between 0.1 and 50.0 compress or
     /// exaggerate depth, so shallow shelves and deep trenches can both be
     /// tuned independently of the world X/Z scale.
     #[arg(long, default_value_t = 1.0, allow_hyphen_values = true, value_parser = parse_water_depth_scale)]
@@ -339,9 +339,9 @@ pub fn validate_water_depth_scale(scale: f64) -> Result<(), String> {
     if !scale.is_finite() {
         return Err("Water depth scale must be a finite number.".to_string());
     }
-    if !(0.1..=5.0).contains(&scale) {
+    if !(0.1..=50.0).contains(&scale) {
         return Err(
-            "Water depth scale must be between 0.1 and 5.0 (1.0 = default mapping).".to_string(),
+            "Water depth scale must be between 0.1 and 50.0 (1.0 = default mapping).".to_string(),
         );
     }
     Ok(())
@@ -999,9 +999,11 @@ mod tests {
             "--bbox",
             "1,2,3,4",
             "--water-depth-scale",
-            "10.0",
+            "50.1",
         ];
         assert!(Args::try_parse_from(cmd.iter()).is_err());
+        assert!(validate_water_depth_scale(20.0).is_ok());
+        assert!(validate_water_depth_scale(50.0).is_ok());
     }
 
     #[test]
