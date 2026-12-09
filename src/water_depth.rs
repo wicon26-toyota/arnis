@@ -925,9 +925,13 @@ pub fn carve_water_column(
         "water carve depth {depth} exceeds the max tier {MAX_WATER_DEPTH}"
     );
     // Clamp to the valid tier range, and keep the bed above bedrock.
+    let floor = terrain_floor_y().max(min_y());
+    if water_y <= floor {
+        return;
+    }
     let depth = depth
         .clamp(0, MAX_WATER_DEPTH)
-        .min((water_y - terrain_floor_y() - 2).max(0));
+        .min((water_y - floor - 2).max(0));
     editor.fill_column_absolute(WATER, x, z, water_y - depth, water_y, false);
     clear_stranded_vegetation(editor, x, z, water_y);
     let bed_y = water_y - depth - 1;
@@ -1002,16 +1006,16 @@ pub fn carve_water_column(
         }
     };
 
-    if bed_y > min_y() {
+    if bed_y > floor {
         editor.set_block_absolute(top_block, x, bed_y, z, None, Some(&[]));
     }
     // Supports the gravity-affected bed; dropped onto bedrock at the lowest carve.
-    if bed_y - 1 > min_y() {
+    if bed_y - 1 > floor {
         editor.set_block_absolute(under_block, x, bed_y - 1, z, None, Some(&[]));
     }
     // Backfill stone so neighbour side-faces never expose air under varied beds.
-    let fill_to = (bed_y - 2).max(min_y() + 1);
-    let fill_from = (bed_y - 12).max(min_y() + 1);
+    let fill_to = bed_y - 2;
+    let fill_from = (bed_y - 12).max(floor + 1);
     if fill_from <= fill_to {
         editor.fill_column_absolute(STONE, x, z, fill_from, fill_to, true);
     }
@@ -1595,6 +1599,37 @@ mod tests {
             nibble_set(&mut field.depth, idx, 4);
         }
         field
+    }
+
+    #[test]
+    fn deep_water_keeps_bedrock_and_neighbour_land_solid() {
+        use crate::block_definitions::BEDROCK;
+        use crate::element_processing::building_test_support::test_editor;
+
+        let _guard = crate::world_editor::FLOOR_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let bbox = XZBBox::rect_from_min_max(0, 0, 15, 15).unwrap();
+        let mut editor = test_editor(&bbox);
+        let road_mask = RoadMaskBitmap::new(&bbox);
+        let field = detail_test_field(false);
+        let floor = terrain_floor_y().max(min_y());
+        let water_y = floor + 20;
+
+        for x in 0..2 {
+            editor.fill_column_absolute(STONE, x, 0, floor + 1, water_y, false);
+            editor.set_block_absolute(BEDROCK, x, floor, 0, None, Some(&[]));
+        }
+        carve_water_column(&mut editor, 0, 0, water_y, 255, &road_mask, &field);
+
+        assert_eq!(editor.get_block_absolute(0, floor, 0), Some(BEDROCK));
+        assert_eq!(editor.get_block_absolute(0, floor + 1, 0), Some(GRAVEL));
+        for y in floor + 2..=water_y {
+            assert_eq!(editor.get_block_absolute(0, y, 0), Some(WATER));
+        }
+        for y in floor + 1..=water_y {
+            assert_eq!(editor.get_block_absolute(1, y, 0), Some(STONE));
+        }
     }
 
     #[test]
