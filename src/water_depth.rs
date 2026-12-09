@@ -10,7 +10,7 @@ use crate::coordinate_system::cartesian::{XZBBox, XZPoint};
 use crate::floodfill_cache::RoadMaskBitmap;
 use crate::ground::Ground;
 use crate::land_cover::LC_WATER;
-use crate::world_editor::{min_y, WorldEditor};
+use crate::world_editor::{min_y, terrain_floor_y, WorldEditor};
 
 /// Flat shoal width in chamfer-DT units; slope only starts past it.
 const SHOAL_DT_UNITS: u16 = 9;
@@ -121,6 +121,18 @@ impl BigWaterField {
             return None;
         }
         Some(lz as usize * self.width + lx as usize)
+    }
+
+    /// Number of cells with a measured depth and their largest requested carve.
+    pub(crate) fn bathymetry_stats(&self) -> (usize, u8) {
+        self.bathymetry_depth_blocks
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .copied()
+            .fold((0, 0), |(count, max), depth| {
+                (count + usize::from(depth > 0), max.max(depth))
+            })
     }
 
     /// Carve depth at the cell; 0 outside the water sub-rect.
@@ -915,7 +927,7 @@ pub fn carve_water_column(
     // Clamp to the valid tier range, and keep the bed above bedrock.
     let depth = depth
         .clamp(0, MAX_WATER_DEPTH)
-        .min((water_y - min_y() - 2).max(0));
+        .min((water_y - terrain_floor_y() - 2).max(0));
     editor.fill_column_absolute(WATER, x, z, water_y - depth, water_y, false);
     clear_stranded_vegetation(editor, x, z, water_y);
     let bed_y = water_y - depth - 1;

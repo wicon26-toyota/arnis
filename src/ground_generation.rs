@@ -198,6 +198,7 @@ pub fn generate_ground_region(
     let tree_spacing = editor.tree_slot_spacing();
     let schematic_trees = editor.tree_pack().is_some();
     let terrain_enabled = ground.elevation_enabled;
+    let solid_ground = args.solid_ground();
     let climate = ground.climate();
 
     let total_blocks: u64 =
@@ -272,7 +273,7 @@ pub fn generate_ground_region(
             // section. Gated on full bbox coverage so out-of-bbox columns
             // don't get stone underneath.
             let mut column_fill_y_min = terrain_floor_y() + 1;
-            if args.fillground {
+            if solid_ground {
                 let chunk_fully_in_bbox = chunk_min_x == chunk_x << 4
                     && chunk_max_x == (chunk_x << 4) + 15
                     && chunk_min_z == chunk_z << 4
@@ -1318,7 +1319,7 @@ pub fn generate_ground_region(
                     }
 
                     // Fill underground; column_fill_y_min skips already-Uniform sections.
-                    if args.fillground {
+                    if solid_ground {
                         editor.fill_column_absolute(
                             STONE,
                             x,

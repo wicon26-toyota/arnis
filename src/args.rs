@@ -356,6 +356,17 @@ fn parse_water_depth_scale(arg: &str) -> Result<f64, String> {
 }
 
 impl Args {
+    /// Whether measured bathymetry has been requested for this Earth world.
+    pub(crate) fn bathymetry_configured(&self) -> bool {
+        self.body.is_earth() && self.jegg500_enabled && self.jegg500_dir.is_some()
+    }
+
+    /// Bathymetry requires a solid substrate so deep water cannot flood under land.
+    /// Explicit fillground still enables the separate ore generation pass.
+    pub(crate) fn solid_ground(&self) -> bool {
+        self.fillground || self.bathymetry_configured()
+    }
+
     /// Whether this run uses real elevation terrain rather than flat ground.
     pub fn terrain(&self) -> bool {
         self.mode.terrain()

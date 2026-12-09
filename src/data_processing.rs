@@ -675,6 +675,12 @@ pub fn generate_world_with_options(
             .with_compression(compression);
         match jegg500::load_jegg500_for_bbox(&config, &llbbox, args.scale, args.rotation) {
             Ok(Some(bathymetry)) => {
+                println!(
+                    "J-EGG500: water depth scale={:.2}, linear={}, solid ground={}",
+                    args.water_depth_scale,
+                    args.linear_water_depth,
+                    args.solid_ground()
+                );
                 if args.legacy_water_depth {
                     crate::water_depth::compute_big_water_field_with_bathymetry(
                         &ground,
@@ -730,6 +736,14 @@ pub fn generate_world_with_options(
         fallback_water_field()
     };
     let big_water_field = big_water_field.with_underwater_detail(args.underwater_detail);
+    if args.bathymetry_configured() {
+        let (cells, max_depth) = big_water_field.bathymetry_stats();
+        println!(
+            "J-EGG500: {cells} water cells with measured depth, maximum requested carve {max_depth} blocks; terrain base Y={}, bedrock Y={}",
+            ground.base_level(),
+            crate::world_editor::terrain_floor_y()
+        );
+    }
     // Resolved once here: a body spanning many tiles must not be measured per tile.
     let still_surfaces = water_areas::prescan_still_surfaces(&elements, &ground, &xzbbox);
 
@@ -915,7 +929,7 @@ pub fn generate_world_with_options(
         // optimistic figure would skip streaming in exactly the runs that need it.
         let available_mb = available_memory_mb();
         eviction_active = matches!(world_format, WorldFormat::JavaAnvil)
-            && should_stream_to_disk(tiles.len(), available_mb, args.fillground);
+            && should_stream_to_disk(tiles.len(), available_mb, args.solid_ground());
 
         // Regions any 3D placement may write to: kept resident (not evicted in-loop)
         // so the post-merge placement pass lands in RAM, then flushed at finalize.
@@ -935,7 +949,7 @@ pub fn generate_world_with_options(
             let (flush_threads, flush_queue) = crate::world_editor::flush_pool_params(
                 tile_batch_size,
                 available_mb,
-                args.fillground,
+                args.solid_ground(),
             );
             if args.benchmark {
                 eprintln!("[BENCHMARK] flush_threads={flush_threads} flush_queue={flush_queue}");
