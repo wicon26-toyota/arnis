@@ -2187,10 +2187,67 @@ $(document).ready(function () {
 
 });
 
+function formatMetricLength(meters) {
+    if (meters >= 1000) {
+        return (meters / 1000).toFixed(2) + ' km';
+    }
+    return Math.round(meters) + ' m';
+}
+
+function formatMetricArea(sqMeters) {
+    if (sqMeters >= 1e6) {
+        return (sqMeters / 1e6).toFixed(2) + ' km²';
+    }
+    return Math.round(sqMeters).toLocaleString() + ' m²';
+}
+
+function updateBboxGpsOverlay(bboxText) {
+    var overlay = document.getElementById('bbox-gps-overlay');
+    if (!overlay) return;
+
+    var parts = (bboxText || '').trim().split(/[,\s]+/).map(Number);
+    if (parts.length !== 4 || parts.some(function (n) { return !isFinite(n); })) {
+        overlay.style.display = 'none';
+        return;
+    }
+
+    var south = Math.min(parts[0], parts[2]);
+    var north = Math.max(parts[0], parts[2]);
+    var west = Math.min(parts[1], parts[3]);
+    var east = Math.max(parts[1], parts[3]);
+
+    if (south === 0 && north === 0 && west === 0 && east === 0 || south === north || west === east) {
+        overlay.style.display = 'none';
+        return;
+    }
+
+    var midLatRad = ((south + north) / 2) * Math.PI / 180;
+    var heightM = (north - south) * 110574;
+    var widthM = (east - west) * 111320 * Math.cos(midLatRad);
+    var areaSqM = widthM * heightM;
+
+    var sizeEl = document.getElementById('bbox-gps-size');
+    var nwEl = document.getElementById('bbox-gps-nw');
+    var neEl = document.getElementById('bbox-gps-ne');
+    var swEl = document.getElementById('bbox-gps-sw');
+    var seEl = document.getElementById('bbox-gps-se');
+
+    if (sizeEl) {
+        sizeEl.textContent = formatMetricLength(widthM) + ' × ' + formatMetricLength(heightM) + ' (' + formatMetricArea(areaSqM) + ')';
+    }
+    if (nwEl) nwEl.textContent = north.toFixed(5) + ', ' + west.toFixed(5);
+    if (neEl) neEl.textContent = north.toFixed(5) + ', ' + east.toFixed(5);
+    if (swEl) swEl.textContent = south.toFixed(5) + ', ' + west.toFixed(5);
+    if (seEl) seEl.textContent = south.toFixed(5) + ', ' + east.toFixed(5);
+
+    overlay.style.display = 'block';
+}
+
 function notifyBboxUpdate() {
     const bboxText = document.getElementById('boxbounds').textContent;
     window.parent.postMessage({ bboxText: bboxText }, '*');
     updateTerrainPreviewButton();
+    updateBboxGpsOverlay(bboxText);
 }
 
 // Max bbox area for the 3D terrain preview; mirrors MINI_MAX_AREA_M2 in preview3d.js.
