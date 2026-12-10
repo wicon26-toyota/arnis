@@ -364,7 +364,7 @@ impl Args {
     /// Bathymetry requires a solid substrate so deep water cannot flood under land.
     /// Explicit fillground still enables the separate ore generation pass.
     pub(crate) fn solid_ground(&self) -> bool {
-        self.fillground || self.bathymetry_configured()
+        self.fillground
     }
 
     /// Whether this run uses real elevation terrain rather than flat ground.

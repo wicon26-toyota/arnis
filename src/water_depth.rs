@@ -2221,7 +2221,18 @@ pub fn carve_lc_water_region(
                     && ground_y <= datum + 2
                 {
                     // A small DEM step is not a hole in the seabed.
-                    carve_water_column(editor, x, z, datum, bwf.depth_at(x, z), road_mask, bwf);
+                    let depth = bwf.depth_at(x, z);
+                    carve_water_column(editor, x, z, datum, depth, road_mask, bwf);
+                    seal_adjacent_land_wall(
+                        editor,
+                        ground,
+                        xzbbox,
+                        tunnel_footprint,
+                        x,
+                        z,
+                        datum,
+                        depth,
+                    );
                     continue;
                 }
             }
@@ -2233,7 +2244,71 @@ pub fn carve_lc_water_region(
                 }
                 water_y = ground_y;
             }
-            carve_water_column(editor, x, z, water_y, bwf.depth_at(x, z), road_mask, bwf);
+            let depth = bwf.depth_at(x, z);
+            carve_water_column(editor, x, z, water_y, depth, road_mask, bwf);
+            seal_adjacent_land_wall(
+                editor,
+                ground,
+                xzbbox,
+                tunnel_footprint,
+                x,
+                z,
+                water_y,
+                depth,
+            );
+        }
+    }
+}
+
+/// Seals the vertical wall on adjacent non-water (land) cells down to the carved
+/// seabed so that water cannot leak under hollow terrain when `fillground` is off.
+#[allow(clippy::too_many_arguments)]
+fn seal_adjacent_land_wall(
+    editor: &mut WorldEditor,
+    ground: &Ground,
+    xzbbox: &XZBBox,
+    tunnel_footprint: &RoadMaskBitmap,
+    x: i32,
+    z: i32,
+    water_y: i32,
+    depth: i32,
+) {
+    if depth <= 0 {
+        return;
+    }
+    let off_x = xzbbox.min_x();
+    let off_z = xzbbox.min_z();
+    let bed_y = (water_y - depth).max(min_y() + 1);
+    for (dx, dz) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
+        let nx = x + dx;
+        let nz = z + dz;
+        if nx < xzbbox.min_x()
+            || nx > xzbbox.max_x()
+            || nz < xzbbox.min_z()
+            || nz > xzbbox.max_z()
+        {
+            continue;
+        }
+        if tunnel_footprint.contains(nx, nz) {
+            continue;
+        }
+        let ncoord = XZPoint::new(nx - off_x, nz - off_z);
+        if ground.cover_class(ncoord) == LC_WATER {
+            continue;
+        }
+        let land_y = editor.get_ground_level(nx, nz);
+        let top_y = land_y.max(water_y) - 1;
+        if top_y >= bed_y {
+            for y in bed_y..=top_y {
+                let block = if y >= top_y - 1 && y <= water_y {
+                    SAND
+                } else if y >= top_y - 3 {
+                    DIRT
+                } else {
+                    STONE
+                };
+                editor.set_block_absolute(block, nx, y, nz, Some(&[AIR]), None);
+            }
         }
     }
 }
