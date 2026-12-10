@@ -1120,8 +1120,77 @@ fn source_tier(metres: f32, compression: DepthCompression) -> f64 {
     }
 }
 
+/// Replace vertical underwater shelf edges with a one-block-per-block ramp.
+///
+/// Only nonzero bathymetry columns participate; zero is the existing sentinel
+/// for land, missing/legacy-only water or outside the rotated world.
+/// On the deeper side of an edge, the ramp is the linear envelope
+/// min(original_depth, shallow_depth + water_path_distance).
+/// Shallow plateaus are not deepened and distant plateau interiors stay intact.
+/// Ascending integer-depth buckets make the result independent of scan order,
+/// and four-neighbour propagation cannot jump across a land corner.
+///
+/// Returns the number of columns changed and the maximum original cardinal
+/// step. No additional per-cell distance or depth array is allocated.
+fn ramp_shelf_edges(depths: &mut [u16], width: usize, height: usize) -> (usize, u16) {
+    if width == 0 || height == 0 || depths.is_empty() {
+        return (0, 0);
+    }
+    debug_assert_eq!(width.checked_mul(height), Some(depths.len()));
+    // Bathymetry field allocation is already bounded by the caller.
+    debug_assert!(depths.len() <= u32::MAX as usize);
+    let max_depth = usize::from(depths.iter().copied().max().unwrap_or(0));
+    if max_depth <= 1 {
+        return (0, 0);
+    }
+    let mut buckets: Vec<Vec<u32>> = (0..=max_depth).map(|_| Vec::new()).collect();
+    let mut max_original_step = 0u16;
+
+    // Start only from shallow cells next to a vertical step, not every cell.
+    // Do not modify the source heights during this discovery pass.
+    for i in 0..depths.len() {
+        let d = depths[i];
+        if d == 0 {
+            continue;
+        }
+        let mut seed = false;
+        for_each_neighbor(i, width, height, |j| {
+            let other = depths[j];
+            if other != 0 {
+                max_original_step = max_original_step.max(d.abs_diff(other));
+                if other > d.saturating_add(1) {
+                    seed = true;
+                }
+            }
+        });
+        if seed {
+            buckets[usize::from(d)].push(i as u32);
+        }
+    }
+    let mut changed = 0usize;
+    for level in 1..max_depth {
+        let current = std::mem::take(&mut buckets[level]);
+        for index in current {
+            let i = index as usize;
+            // A lower shelf may already have reached an originally queued cell.
+            if usize::from(depths[i]) != level {
+                continue;
+            }
+            let next = (level + 1) as u16;
+            for_each_neighbor(i, width, height, |j| {
+                if depths[j] != 0 && depths[j] > next {
+                    depths[j] = next;
+                    changed += 1;
+                    buckets[level + 1].push(j as u32);
+                }
+            });
+        }
+    }
+    (changed, max_original_step)
+}
+
 /// Original sample positions -> compact IDW -> coast constraint -> unrestricted
-/// water-only gap extension -> quantized shelves. Depths outside source support
+/// water-only gap extension -> quantized shelves -> local linear ramps. Depths outside source support
 /// are estimates, not additional J-EGG500 observations.
 fn apply_coastal_bathymetry(
     field: &mut BigWaterField,
@@ -1339,6 +1408,15 @@ fn apply_coastal_bathymetry(
     }
     if histogram.len() <= 32 {
         eprintln!("J-EGG500 shelf histogram (depth blocks: cells): {histogram:?}");
+    }
+    // Keep the v8 source tiers, global vertical fit, and histogram intact.
+    // Apply the optional visual geometry only after all water depths are mapped.
+    // At scale <= 1 the pre-existing non-exaggerated generation is unchanged.
+    if requested > 1.0 {
+        let (changed, max_original_step) = ramp_shelf_edges(&mut result, w, h);
+        eprintln!(
+            "J-EGG500 shelf ramps v9: changed-cells={changed}, original-max-cardinal-step={max_original_step}, target-max-cardinal-step=1, slope=1 block/block"
+        );
     }
     field.bathymetry_depth_blocks = Some(result);
 }
@@ -2086,6 +2164,38 @@ mod tests {
         assert!((grid.direct_depth(350, 100, |_, _| true).unwrap().0 - 10.0).abs() < 1e-5);
         assert!(grid.direct_depth(3000, 100, |_, _| true).is_none());
         assert_eq!(grid.direct_depth(350, 100, |px, _| px < 300.0).unwrap().0, 5.0);
+    }
+
+    #[test]
+    fn shelf_ramp_preserves_plateaus_and_interpolates_twenty_block_edge() {
+        let mut depths = vec![100u16; 80];
+        depths.extend(vec![120u16; 80]);
+        let (changed, max_step) = ramp_shelf_edges(&mut depths, 160, 1);
+        assert_eq!((changed, max_step), (19, 20));
+        assert!(depths[..80].iter().all(|&d| d == 100));
+        assert_eq!(&depths[80..100], &(101u16..=120).collect::<Vec<_>>());
+        assert!(depths[99..].iter().all(|&d| d == 120));
+        assert!(depths.windows(2).all(|pair| pair[0].abs_diff(pair[1]) <= 1));
+    }
+
+    #[test]
+    fn shelf_ramp_is_water_only_and_handles_multiple_edges() {
+        let mut depths = vec![10u16, 30, 30, 0, 70, 70, 71, 0, 20, 30, 20];
+        ramp_shelf_edges(&mut depths, 11, 1);
+        assert_eq!(depths, vec![10, 11, 12, 0, 70, 70, 71, 0, 20, 21, 20]);
+        let unchanged = depths.clone();
+        assert_eq!(ramp_shelf_edges(&mut depths, 11, 1).0, 0);
+        assert_eq!(depths, unchanged);
+    }
+
+    #[test]
+    fn shelf_ramp_limits_cardinal_steps_in_two_dimensions() {
+        let mut depths = vec![10u16, 30, 30, 10, 30, 30, 10, 30, 30];
+        ramp_shelf_edges(&mut depths, 3, 3);
+        assert_eq!(depths, vec![10, 11, 12, 10, 11, 12, 10, 11, 12]);
+        let mut separated = vec![10u16, 0, 0, 90];
+        assert_eq!(ramp_shelf_edges(&mut separated, 2, 2).0, 0);
+        assert_eq!(separated, vec![10, 0, 0, 90]);
     }
 
     #[test]
