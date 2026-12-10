@@ -105,8 +105,10 @@ pub fn run_gui() -> Result<(), String> {
     // Configure thread pool with 90% CPU cap to keep system responsive
     crate::floodfill_cache::configure_rayon_thread_pool(0.9);
 
-    // Clean up old cached elevation tiles on startup
-    crate::elevation_data::cleanup_old_cached_tiles();
+    // Clean up old cached elevation tiles in the background so it does not block UI startup
+    std::thread::spawn(|| {
+        crate::elevation_data::cleanup_old_cached_tiles();
+    });
 
     // Launch the UI
     println!("Launching UI...");
@@ -1325,7 +1327,7 @@ fn gui_start_generation(
     tauri::async_runtime::spawn(async move {
         // Held until the worker finishes, on every path, so the globals stay this run's.
         let _generation_slot = generation_slot;
-        if let Err(e) = tokio::task::spawn_blocking(move || {
+        if let Err(e) = tauri::async_runtime::spawn_blocking(move || {
             let world_path = PathBuf::from(&selected_world);
 
             // Determine world format from UI selection first (needed for session lock decision)
