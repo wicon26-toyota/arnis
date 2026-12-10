@@ -295,6 +295,7 @@ pub fn fetch_data_from_overpass(
         "https://z.overpass-api.de/api/interpreter",
     ];
     let fallback_api_servers: Vec<&str> = vec![
+        "https://overpass.openstreetmap.fr/api/interpreter",
         "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
         "https://overpass.private.coffee/api/interpreter",
     ];
