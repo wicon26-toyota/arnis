@@ -1189,8 +1189,204 @@ fn ramp_shelf_edges(depths: &mut [u16], width: usize, height: usize) -> (usize, 
     (changed, max_original_step)
 }
 
+// Sub-block depth units let a ramp span several horizontal blocks per
+// vertical block while keeping the integer bucket queue compact.
+const RAMP_SUBDIV: u16 = 8;
+
+/// Stable coordinate hash: no runtime random generator or generation-order
+/// dependency. Interpolate between lattice points instead of adding per-block
+/// white noise, which would make the sea floor look pixelated.
+fn ramp_noise_hash(x: i32, z: i32, salt: u32) -> f64 {
+    let mut h = (x as u32).wrapping_mul(0x9e3779b1)
+        ^ (z as u32).wrapping_mul(0x85ebca77)
+        ^ salt;
+    h ^= h >> 16;
+    h = h.wrapping_mul(0x7feb352d);
+    h ^= h >> 15;
+    h = h.wrapping_mul(0x846ca68b);
+    h ^= h >> 16;
+    f64::from(h) / f64::from(u32::MAX)
+}
+
+fn ramp_noise(x: i32, z: i32, cell: i32, salt: u32) -> f64 {
+    let gx = x.div_euclid(cell);
+    let gz = z.div_euclid(cell);
+    let smooth = |t: f64| t * t * (3.0 - 2.0 * t);
+    let tx = smooth(f64::from(x.rem_euclid(cell)) / f64::from(cell));
+    let tz = smooth(f64::from(z.rem_euclid(cell)) / f64::from(cell));
+    let a = ramp_noise_hash(gx, gz, salt);
+    let b = ramp_noise_hash(gx + 1, gz, salt);
+    let c = ramp_noise_hash(gx, gz + 1, salt);
+    let d = ramp_noise_hash(gx + 1, gz + 1, salt);
+    (a + (b - a) * tx) * (1.0 - tz) + (c + (d - c) * tx) * tz
+}
+
+/// Monotone cubic Hermite segment between two adjacent shelf elevations.
+/// The two endpoint slopes are independent, so slopes can be asymmetric.
+/// Slopes in [0, 1] preserve monotonicity and the original shelf endpoints.
+fn shelf_hermite(t: f64, start_slope: f64, end_slope: f64) -> f64 {
+    let t = t.clamp(0.0, 1.0);
+    let t2 = t * t;
+    let t3 = t2 * t;
+    (-2.0 * t3 + 3.0 * t2
+        + (t3 - 2.0 * t2 + t) * start_slope
+        + (t3 - t2) * end_slope)
+        .clamp(0.0, 1.0)
+}
+
+/// Include diagonals for a less grid-aligned slope, but never cross a corner
+/// where either of its two cardinal neighbours is land or unsupported water.
+fn for_each_ramp_neighbor(
+    i: usize, w: usize, h: usize, original: &[u16],
+    mut f: impl FnMut(usize, bool),
+) {
+    for_each_neighbor(i, w, h, |j| {
+        if original[j] != 0 {
+            f(j, false);
+        }
+    });
+    let x = i % w;
+    let z = i / w;
+    if z > 0 && original[i - w] != 0 {
+        if x > 0 && original[i - 1] != 0 && original[i - w - 1] != 0 {
+            f(i - w - 1, true);
+        }
+        if x + 1 < w && original[i + 1] != 0 && original[i - w + 1] != 0 {
+            f(i - w + 1, true);
+        }
+    }
+    if z + 1 < h && original[i + w] != 0 {
+        if x > 0 && original[i - 1] != 0 && original[i + w - 1] != 0 {
+            f(i + w - 1, true);
+        }
+        if x + 1 < w && original[i + 1] != 0 && original[i + w + 1] != 0 {
+            f(i + w + 1, true);
+        }
+    }
+}
+
+/// Naturalise only the transition bands of the already quantized v8 shelves.
+/// First propagate a spatially varying sub-block depth envelope, then map
+/// transition depths through monotone cubic Hermite curves between actual
+/// shelf levels. Wide plateau interiors and all zero sentinels stay intact.
+/// The final v9 pass bounds remaining cardinal jumps after voxel rounding.
+///
+/// Returns (curved cells, safety-adjusted cells, original max cardinal step).
+fn naturalize_shelf_edges(
+    depths: &mut [u16], width: usize, height: usize, min_x: i32, min_z: i32,
+) -> (usize, usize, u16) {
+    if width == 0 || height == 0 || depths.is_empty() {
+        return (0, 0, 0);
+    }
+    debug_assert_eq!(width.checked_mul(height), Some(depths.len()));
+    debug_assert!(depths.len() <= u32::MAX as usize);
+    let max_depth = depths.iter().copied().max().unwrap_or(0);
+    if max_depth <= 1 {
+        return (0, 0, 0);
+    }
+    // MAX_WATER_DEPTH * 8 fits in u16. Keep a robust fallback for any
+    // future caller that uses a wider depth range.
+    let Some(max_tick) = max_depth.checked_mul(RAMP_SUBDIV) else {
+        let (changed, step) = ramp_shelf_edges(depths, width, height);
+        return (0, changed, step);
+    };
+    let mut present = vec![false; usize::from(max_depth) + 1];
+    let mut max_original_step = 0u16;
+    let mut buckets: Vec<Vec<u32>> = (0..=usize::from(max_tick)).map(|_| Vec::new()).collect();
+    let mut has_seed = false;
+    for i in 0..depths.len() {
+        let d = depths[i];
+        if d == 0 {
+            continue;
+        }
+        present[usize::from(d)] = true;
+        let mut seed = false;
+        for_each_neighbor(i, width, height, |j| {
+            let other = depths[j];
+            if other != 0 {
+                max_original_step = max_original_step.max(d.abs_diff(other));
+                seed |= other > d.saturating_add(1);
+            }
+        });
+        if seed {
+            buckets[usize::from(d * RAMP_SUBDIV)].push(i as u32);
+            has_seed = true;
+        }
+    }
+    if !has_seed {
+        return (0, 0, max_original_step);
+    }
+    let levels: Vec<u16> = present.iter().enumerate()
+        .filter_map(|(i, &yes)| yes.then_some(i as u16)).collect();
+    let mut ticks: Vec<u16> = depths.iter().map(|&d| d * RAMP_SUBDIV).collect();
+    // Ramp width varies coherently over tens of blocks, with a smaller
+    // secondary wavelength. 3..5 eighth-blocks per cardinal step means
+    // about 1.6..2.67 horizontal blocks per vertical block before curvature.
+    let position = |i: usize| (
+        min_x.saturating_add((i % width) as i32),
+        min_z.saturating_add((i / width) as i32),
+    );
+    for level in 1..usize::from(max_tick) {
+        let current = std::mem::take(&mut buckets[level]);
+        for index in current {
+            let i = index as usize;
+            if usize::from(ticks[i]) != level {
+                continue;
+            }
+            let (x, z) = position(i);
+            let n = 0.7 * ramp_noise(x, z, 96, 0x2137a9d1)
+                + 0.3 * ramp_noise(x, z, 32, 0x8ca52fb3);
+            let cardinal = (3.0 + 2.0 * n).round() as usize;
+            // 181/128 is a close integer approximation of sqrt(2).
+            let diagonal = (cardinal * 181 + 64) / 128;
+            for_each_ramp_neighbor(i, width, height, depths, |j, diag| {
+                let next = level + if diag { diagonal } else { cardinal };
+                if next < usize::from(ticks[j]) {
+                    ticks[j] = next as u16;
+                    buckets[next].push(j as u32);
+                }
+            });
+        }
+    }
+    drop(buckets);
+    let mut curved = 0usize;
+    for (i, d) in depths.iter_mut().enumerate() {
+        if *d == 0 || ticks[i] >= *d * RAMP_SUBDIV {
+            continue;
+        }
+        let raw = f64::from(ticks[i]) / f64::from(RAMP_SUBDIV);
+        // Use the actual v8 shelf heights, including non-integer effective
+        // scale after world-floor fitting; do not assume a nominal 20x.
+        let upper = levels.partition_point(|&v| f64::from(v) < raw);
+        let target = if upper == 0 {
+            levels[0]
+        } else if upper == levels.len() {
+            *d
+        } else {
+            let lo = f64::from(levels[upper - 1]);
+            let hi = f64::from(levels[upper]);
+            let t = (raw - lo) / (hi - lo);
+            let (x, z) = position(i);
+            // Different starting and ending tangents produce a continuum
+            // from near-S curves to asymmetrically eased slopes.
+            let salt = u32::from(levels[upper]).wrapping_mul(0x9e3779b1);
+            let m0 = 0.05 + 0.85 * ramp_noise(x, z, 113, salt ^ 0x31c18b4f);
+            let m1 = 0.05 + 0.85 * ramp_noise(x, z, 79, salt ^ 0x7452d693);
+            (lo + (hi - lo) * shelf_hermite(t, m0, m1)).round() as u16
+        };
+        let target = target.max(1).min(*d);
+        if target != *d {
+            *d = target;
+            curved += 1;
+        }
+    }
+    drop(ticks);
+    let (safety_adjusted, _) = ramp_shelf_edges(depths, width, height);
+    (curved, safety_adjusted, max_original_step)
+}
+
 /// Original sample positions -> compact IDW -> coast constraint -> unrestricted
-/// water-only gap extension -> quantized shelves -> local linear ramps. Depths outside source support
+/// water-only gap extension -> quantized shelves -> natural spline ramps. Depths outside source support
 /// are estimates, not additional J-EGG500 observations.
 fn apply_coastal_bathymetry(
     field: &mut BigWaterField,
@@ -1413,9 +1609,10 @@ fn apply_coastal_bathymetry(
     // Apply the optional visual geometry only after all water depths are mapped.
     // At scale <= 1 the pre-existing non-exaggerated generation is unchanged.
     if requested > 1.0 {
-        let (changed, max_original_step) = ramp_shelf_edges(&mut result, w, h);
+        let (curved, safety_adjusted, max_original_step) =
+            naturalize_shelf_edges(&mut result, w, h, min_x, min_z);
         eprintln!(
-            "J-EGG500 shelf ramps v9: changed-cells={changed}, original-max-cardinal-step={max_original_step}, target-max-cardinal-step=1, slope=1 block/block"
+            "J-EGG500 natural ramps v10: curved-cells={curved}, safety-adjusted-cells={safety_adjusted}, original-max-cardinal-step={max_original_step}, target-max-cardinal-step=1, profile=monotone cubic Hermite, width=1.6..2.67 blocks per vertical block"
         );
     }
     field.bathymetry_depth_blocks = Some(result);
@@ -2164,6 +2361,53 @@ mod tests {
         assert!((grid.direct_depth(350, 100, |_, _| true).unwrap().0 - 10.0).abs() < 1e-5);
         assert!(grid.direct_depth(3000, 100, |_, _| true).is_none());
         assert_eq!(grid.direct_depth(350, 100, |px, _| px < 300.0).unwrap().0, 5.0);
+    }
+
+    #[test]
+    fn natural_ramp_cubic_is_monotone_with_asymmetric_tangents() {
+        for (a, b) in [(0.05, 0.9), (0.9, 0.05), (0.3, 0.3)] {
+            assert_eq!(shelf_hermite(0.0, a, b), 0.0);
+            assert_eq!(shelf_hermite(1.0, a, b), 1.0);
+            let mut prev = 0.0;
+            for i in 1..=100 {
+                let value = shelf_hermite(f64::from(i) / 100.0, a, b);
+                assert!(value >= prev && value <= 1.0);
+                prev = value;
+            }
+        }
+        assert_ne!(shelf_hermite(0.5, 0.05, 0.9), shelf_hermite(0.5, 0.9, 0.05));
+    }
+
+    #[test]
+    fn natural_ramp_preserves_wide_shelves_and_varies_along_the_edge() {
+        let (w, h) = (240, 192);
+        let original: Vec<u16> = (0..w * h)
+            .map(|i| if i % w < 100 { 100 } else { 120 }).collect();
+        let mut a = original.clone();
+        let (curved, _, max_step) = naturalize_shelf_edges(&mut a, w, h, -200, -300);
+        assert!(curved > 0);
+        assert_eq!(max_step, 20);
+        let mut b = original.clone();
+        naturalize_shelf_edges(&mut b, w, h, -200, -300);
+        assert_eq!(a, b);
+        assert!(a.iter().enumerate().all(|(i, &d)| {
+            d <= original[i] && (i % w >= 100 || d == 100)
+                && (i % w < 180 || d == 120)
+        }));
+        assert!((1..h).any(|z| a[z*w+100..z*w+170] != a[100..170]));
+        for i in 0..a.len() {
+            for_each_neighbor(i, w, h, |j| assert!(a[i].abs_diff(a[j]) <= 1));
+        }
+    }
+
+    #[test]
+    fn natural_ramp_does_not_cross_zero_or_modify_flat_water() {
+        let mut a = vec![10u16, 0, 0, 90];
+        assert_eq!(naturalize_shelf_edges(&mut a, 2, 2, 0, 0), (0, 0, 0));
+        assert_eq!(a, vec![10, 0, 0, 90]);
+        let mut b = vec![40u16; 100];
+        assert_eq!(naturalize_shelf_edges(&mut b, 10, 10, 0, 0), (0, 0, 0));
+        assert!(b.iter().all(|&d| d == 40));
     }
 
     #[test]
