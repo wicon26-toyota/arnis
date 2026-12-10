@@ -11,8 +11,8 @@ license = "Apache-2.0"
 readme = "README.md"
 
 [profile.dev]
-# Keep file/line backtraces while drastically reducing PDB size and link time.
-debug = "line-tables-only"
+# Omit PDB debuginfo in dev builds to maximize link speed for the main binary.
+debug = 0
 
 [profile.dev.package."*"]
 # Optimize dependencies in dev builds for fast UI/runtime startup and omit their debuginfo to speed up linking.
