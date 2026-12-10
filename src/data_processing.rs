@@ -1029,35 +1029,68 @@ pub fn generate_world_with_options(
         let mut last_emitted_pct = 20.0_f64;
         // Placement-side ticks so the bar moves before the first batch merges.
         let tiles_placed = std::sync::atomic::AtomicUsize::new(0);
-        for batch in indexed_tiles.chunks(tile_batch_size) {
-            // Phase 1: process this batch of tiles in parallel
-            let place_start = std::time::Instant::now();
-            let batch_results: Vec<_> = batch
-                .par_iter()
-                .map(|&(tile_idx, tile_bounds)| {
+        // Streaming producer-consumer pipeline: rayon workers process all tiles
+        // without per-batch synchronization barriers (eliminating straggler stalls),
+        // while the main thread merges and flushes completed tiles concurrently.
+        // The bounded channel caps in-flight tile memory to `tile_batch_size`.
+        let (tx, rx) = std::sync::mpsc::sync_channel(tile_batch_size);
+        let merge_result: Result<(), String> = std::thread::scope(|scope| {
+            let tiles_placed_ref = &tiles_placed;
+            let xzbbox_ref = &xzbbox;
+            let indexed_tiles_ref = &indexed_tiles;
+            let tile_assignments_ref = &tile_assignments;
+            let elements_ref = &elements;
+            let ground_ref = &ground;
+            let tree_pack_ref = &tree_pack;
+            let sealed_surface_ref = &sealed_surface;
+            let signage_ctx_ref = &signage_ctx;
+            let models_3d_suppressed_ref = &models_3d_suppressed;
+            let landmark_suppressed_ref = &landmark_suppressed;
+            let outline_suppression_ref = &outline_suppression;
+            let highway_connectivity_ref = &highway_connectivity;
+            let flood_fill_cache_ref = &flood_fill_cache;
+            let building_footprints_ref = &building_footprints;
+            let building_passages_ref = &building_passages;
+            let road_mask_ref = &road_mask;
+            let rail_mask_ref = &rail_mask;
+            let tunnel_footprint_ref = &tunnel_footprint;
+            let big_water_field_ref = &big_water_field;
+            let bridge_structures_ref = &bridge_structures;
+            let bridge_surface_ref = &bridge_surface;
+            let bridge_outlines_ref = &bridge_outlines;
+            let rail_bridge_internal_endpoints_ref = &rail_bridge_internal_endpoints;
+            let tunnel_internal_endpoints_ref = &tunnel_internal_endpoints;
+            let tunnel_portals_ref = &tunnel_portals;
+            let part_groups_ref = &part_groups;
+            let group_members_ref = &group_members;
+            let still_surfaces_ref = &still_surfaces;
+
+            let producer = scope.spawn(move || {
+                let place_start = std::time::Instant::now();
+                indexed_tiles_ref.par_iter().for_each_with(tx, |tx, &(tile_idx, tile_bounds)| {
                     // max_* are exclusive; rect_from_min_max treats max as inclusive,
                     // so subtract 1. Clamp to the world bbox so edge-tile halos don't
                     // extend past world bounds.
                     let tile_xzbbox = XZBBox::rect_from_min_max(
-                        (tile_bounds.min_x - tile::TILE_EDITOR_HALO).max(xzbbox.min_x()),
-                        (tile_bounds.min_z - tile::TILE_EDITOR_HALO).max(xzbbox.min_z()),
-                        (tile_bounds.max_x - 1 + tile::TILE_EDITOR_HALO).min(xzbbox.max_x()),
-                        (tile_bounds.max_z - 1 + tile::TILE_EDITOR_HALO).min(xzbbox.max_z()),
+                        (tile_bounds.min_x - tile::TILE_EDITOR_HALO).max(xzbbox_ref.min_x()),
+                        (tile_bounds.min_z - tile::TILE_EDITOR_HALO).max(xzbbox_ref.min_z()),
+                        (tile_bounds.max_x - 1 + tile::TILE_EDITOR_HALO).min(xzbbox_ref.max_x()),
+                        (tile_bounds.max_z - 1 + tile::TILE_EDITOR_HALO).min(xzbbox_ref.max_z()),
                     )
                     .expect("Failed to create tile XZBBox");
 
                     let mut tile_editor = WorldEditor::new(PathBuf::new(), &tile_xzbbox, llbbox);
-                    tile_editor.set_ground(Arc::clone(&ground));
-                    tile_editor.set_ground_origin(xzbbox.min_x(), xzbbox.min_z());
+                    tile_editor.set_ground(Arc::clone(ground_ref));
+                    tile_editor.set_ground_origin(xzbbox_ref.min_x(), xzbbox_ref.min_z());
                     // Ground generation runs on tile editors, so they need the real scale.
                     tile_editor.set_projection_info(&args.projection.to_string(), args.scale);
                     tile_editor.set_place_schematics(args.use_3d);
                     tile_editor.set_map_decals(place_branding);
-                    if let Some(ref tp) = tree_pack {
+                    if let Some(ref tp) = tree_pack_ref {
                         tile_editor.set_tree_pack(Arc::clone(tp));
                     }
-                    tile_editor.set_sealed_surface(Arc::clone(&sealed_surface));
-                    if let Some(ctx) = &signage_ctx {
+                    tile_editor.set_sealed_surface(Arc::clone(sealed_surface_ref));
+                    if let Some(ctx) = signage_ctx_ref {
                         tile_editor.set_signage(Arc::clone(ctx));
                     }
                     tile_editor.set_strict_bounds(
@@ -1070,12 +1103,12 @@ pub fn generate_world_with_options(
                     let mut tile_rail_tunnel_points: Vec<(i32, i32)> = Vec::new();
                     let mut tile_tunnel_cells: Vec<highways::HighwayTunnelCell> = Vec::new();
 
-                    for &elem_idx in &tile_assignments[tile_idx] {
-                        let element = &elements[elem_idx];
+                    for &elem_idx in &tile_assignments_ref[tile_idx] {
+                        let element = &elements_ref[elem_idx];
                         let suppression_key = (element.kind(), element.id());
-                        if models_3d_suppressed.contains(&suppression_key)
-                            || (has_landmarks && landmark_suppressed.contains(&suppression_key))
-                            || outline_suppression.contains(&suppression_key)
+                        if models_3d_suppressed_ref.contains(&suppression_key)
+                            || (has_landmarks && landmark_suppressed_ref.contains(&suppression_key))
+                            || outline_suppression_ref.contains(&suppression_key)
                         {
                             continue;
                         }
@@ -1083,46 +1116,46 @@ pub fn generate_world_with_options(
                             &mut tile_editor,
                             element,
                             args,
-                            &highway_connectivity,
-                            &flood_fill_cache,
-                            &building_footprints,
-                            &building_passages,
-                            &road_mask,
-                            &rail_mask,
-                            &tunnel_footprint,
+                            highway_connectivity_ref,
+                            flood_fill_cache_ref,
+                            building_footprints_ref,
+                            building_passages_ref,
+                            road_mask_ref,
+                            rail_mask_ref,
+                            tunnel_footprint_ref,
                             // World bbox (not tile) for relation/area ring clipping: clipping to
                             // the tile can drop a relation whose ring fails to close. The tile
                             // editor still bounds the actual writes.
-                            &xzbbox,
-                            &big_water_field,
-                            &bridge_structures,
-                            &bridge_surface,
-                            &bridge_outlines,
-                            &rail_bridge_internal_endpoints,
+                            xzbbox_ref,
+                            big_water_field_ref,
+                            bridge_structures_ref,
+                            bridge_surface_ref,
+                            bridge_outlines_ref,
+                            rail_bridge_internal_endpoints_ref,
                             &mut tile_rail_tunnel_points,
-                            &tunnel_internal_endpoints,
-                            &tunnel_portals,
+                            tunnel_internal_endpoints_ref,
+                            tunnel_portals_ref,
                             &mut tile_tunnel_cells,
-                            &part_groups,
-                            &group_members,
-                            &still_surfaces,
+                            part_groups_ref,
+                            group_members_ref,
+                            still_surfaces_ref,
                         );
                     }
 
                     // Per-tile ground + ore + ESA-water over strict bounds (parallel);
                     // neighbour reads use the editor halo from intersection assignment.
-                    let g_min_x = tile_bounds.min_x.max(xzbbox.min_x());
-                    let g_max_x = (tile_bounds.max_x - 1).min(xzbbox.max_x());
-                    let g_min_z = tile_bounds.min_z.max(xzbbox.min_z());
-                    let g_max_z = (tile_bounds.max_z - 1).min(xzbbox.max_z());
+                    let g_min_x = tile_bounds.min_x.max(xzbbox_ref.min_x());
+                    let g_max_x = (tile_bounds.max_x - 1).min(xzbbox_ref.max_x());
+                    let g_min_z = tile_bounds.min_z.max(xzbbox_ref.min_z());
+                    let g_max_z = (tile_bounds.max_z - 1).min(xzbbox_ref.max_z());
                     ground_generation::generate_ground_region(
                         &mut tile_editor,
-                        ground.as_ref(),
+                        ground_ref.as_ref(),
                         args,
-                        &xzbbox,
-                        &building_footprints,
-                        &tunnel_footprint,
-                        &bridge_surface,
+                        xzbbox_ref,
+                        building_footprints_ref,
+                        tunnel_footprint_ref,
+                        bridge_surface_ref,
                         g_min_x,
                         g_max_x,
                         g_min_z,
@@ -1141,11 +1174,11 @@ pub fn generate_world_with_options(
                     }
                     crate::water_depth::carve_lc_water_region(
                         &mut tile_editor,
-                        ground.as_ref(),
-                        &xzbbox,
-                        &big_water_field,
-                        &road_mask,
-                        &tunnel_footprint,
+                        ground_ref.as_ref(),
+                        xzbbox_ref,
+                        big_water_field_ref,
+                        road_mask_ref,
+                        tunnel_footprint_ref,
                         g_min_x,
                         g_max_x,
                         g_min_z,
@@ -1170,34 +1203,33 @@ pub fn generate_world_with_options(
                     // Emit on whole-percent steps only; the monotonic clamp
                     // reconciles these with the merge-side emits.
                     let placed =
-                        tiles_placed.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                        tiles_placed_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                     if (placed * 50 / total_tiles) != ((placed - 1) * 50 / total_tiles) {
                         let pct = 20.0 + (placed as f64 / total_tiles as f64) * 50.0;
                         emit_gui_progress_update_ex(pct, "Generating area...", eviction_active);
                     }
 
-                    (
+                    let _ = tx.send((
                         tile_idx,
                         tile_editor.into_world(),
                         tile_rail_tunnel_points,
                         tile_tunnel_cells,
                         tile_road_overrides,
-                    )
-                })
-                .collect();
-            place_dur += place_start.elapsed();
+                    ));
+                });
+                place_start.elapsed()
+            });
 
-            let merge_start = std::time::Instant::now();
-            // Phase 2: merge this batch's results into the main editor (sequential).
-            // batch_results is dropped after this loop, freeing memory before next batch.
+            // Consumer: merge and flush each tile as soon as a worker finishes it.
             for (
                 tile_idx,
                 tile_world,
                 tile_rail_tunnel_points,
                 tile_tunnel_cells,
                 tile_road_overrides,
-            ) in batch_results
+            ) in rx
             {
+                let merge_start = std::time::Instant::now();
                 editor.merge_world(
                     tile_world,
                     tiles[tile_idx].min_x,
@@ -1260,9 +1292,14 @@ pub fn generate_world_with_options(
                     emit_gui_progress_update_ex(pct, "Generating area...", eviction_active);
                     last_emitted_pct = pct;
                 }
+                merge_dur += merge_start.elapsed();
             }
-            merge_dur += merge_start.elapsed();
-        }
+            if let Ok(dur) = producer.join() {
+                place_dur = dur;
+            }
+            Ok(())
+        });
+        merge_result?;
         bench.report("element_placement", place_dur);
         bench.report("tile_merge", merge_dur);
         bench.reset();
