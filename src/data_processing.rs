@@ -747,7 +747,7 @@ pub fn generate_world_with_options(
         let floor = crate::world_editor::terrain_floor_y();
         let capacity = (sea - floor - 1).max(0);
         println!(
-            "J-EGG500: {cells} water cells with measured depth, maximum requested depth {max_depth} blocks; sea datum Y={sea}, terrain base Y={}, bedrock Y={floor}, available depth={capacity}",
+            "J-EGG500: {cells} water cells with bathymetry-derived depth (including estimates), maximum requested depth {max_depth} blocks; sea datum Y={sea}, terrain base Y={}, bedrock Y={floor}, available depth={capacity}",
             ground.base_level()
         );
         if i32::from(max_depth) > capacity {

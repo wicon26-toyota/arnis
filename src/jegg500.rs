@@ -165,7 +165,7 @@ fn parse_jegg500_line(line: &str) -> Result<Option<JeggSample>, String> {
 }
 
 /// Return the integer-degree tile names that overlap `llbbox`.
-fn overlapping_tile_paths(base_dir: &Path, llbbox: &LLBBox) -> Vec<PathBuf> {
+pub(crate) fn overlapping_tile_paths(base_dir: &Path, llbbox: &LLBBox) -> Vec<PathBuf> {
     let min_lat = llbbox.min().lat().floor() as i32;
     let max_lat = llbbox.max().lat().ceil() as i32;
     let min_lon = llbbox.min().lng().floor() as i32;
@@ -181,7 +181,7 @@ fn overlapping_tile_paths(base_dir: &Path, llbbox: &LLBBox) -> Vec<PathBuf> {
 }
 
 /// Read all samples from a single J-EGG500 tile file.
-fn read_tile_file(path: &Path) -> Result<Vec<JeggSample>, String> {
+pub(crate) fn read_tile_file(path: &Path) -> Result<Vec<JeggSample>, String> {
     let file = File::open(path)
         .map_err(|e| format!("Failed to open J-EGG500 file {}: {e}", path.display()))?;
     let reader = BufReader::new(file);
@@ -415,7 +415,19 @@ pub fn load_jegg500_for_bbox(
     let mut files_read = 0usize;
     let mut samples_read = 0usize;
     let mut first_tile_error: Option<String> = None;
-    let tile_paths = overlapping_tile_paths(&config.base_dir, llbbox);
+    // Read neighbouring tiles as well: a narrow world may have no points
+    // inside it, but nearby offshore observations can constrain estimates.
+    let padded = LLBBox::new(
+        (llbbox.min().lat() - 0.02).max(-90.0),
+        (llbbox.min().lng() - 0.02).max(-180.0),
+        (llbbox.max().lat() + 0.02).min(90.0),
+        (llbbox.max().lng() + 0.02).min(180.0),
+    ).map_err(|e| format!("J-EGG500 padded bbox: {e}"))?;
+    let tile_paths = overlapping_tile_paths(&config.base_dir, &padded);
+    let mut inside_count = 0usize;
+    let mut inside_min = f32::INFINITY;
+    let mut inside_max = f32::NEG_INFINITY;
+    let margin = (MESH_SPACING_M * scale * 2.0).ceil() as i32;
 
     for path in &tile_paths {
         if !path.exists() {
@@ -439,8 +451,21 @@ pub fn load_jegg500_for_bbox(
         files_read += 1;
         for sample in tile_samples {
             any_sample = true;
+            if sample.lat >= llbbox.min().lat() && sample.lat <= llbbox.max().lat()
+                && sample.lon >= llbbox.min().lng() && sample.lon <= llbbox.max().lng()
+            {
+                inside_count += 1;
+                inside_min = inside_min.min(sample.depth_m);
+                inside_max = inside_max.max(sample.depth_m);
+            }
             if let Some(projected) = project_sample(&sample, &transformer) {
-                projected_samples.push(projected);
+                if projected.x >= source_xzbbox.min_x().saturating_sub(margin)
+                    && projected.x <= source_xzbbox.max_x().saturating_add(margin)
+                    && projected.z >= source_xzbbox.min_z().saturating_sub(margin)
+                    && projected.z <= source_xzbbox.max_z().saturating_add(margin)
+                {
+                    projected_samples.push(projected);
+                }
             }
         }
     }
@@ -458,6 +483,16 @@ pub fn load_jegg500_for_bbox(
         return Ok(None);
     }
 
+    if inside_count == 0 {
+        eprintln!("Warning: J-EGG500: 0 raw observations inside the selected bbox. Nearby offshore points may constrain estimates; no measured seabed can be claimed.");
+    } else {
+        eprintln!("J-EGG500: {inside_count} raw points inside bbox, depth {inside_min:.2}..{inside_max:.2} m");
+        if inside_max == inside_min {
+            eprintln!("Warning: J-EGG500: constant source depth inside bbox; relief between samples is absent.");
+        }
+    }
+    eprintln!("J-EGG500: {} raw projected points within the support margin", projected_samples.len());
+    // Retain the legacy grid for compatibility; generation uses raw coordinates.
     let depth_m = rasterize_samples(
         &projected_samples,
         grid_origin_x,
@@ -496,12 +531,8 @@ pub fn load_jegg500_for_bbox(
         rotation_degrees,
     );
 
-    if populated_cells == 0 {
-        eprintln!(
-            "Warning: J-EGG500 tiles contained no samples inside the generated area; \
-             ignoring bathymetry."
-        );
-        return Ok(None);
+    if projected_samples.is_empty() {
+        eprintln!("Warning: J-EGG500 tiles are present but no samples are close enough to the selected area; only an estimated sea-level coastal profile is possible.");
     }
 
     Ok(Some(
@@ -515,7 +546,11 @@ pub fn load_jegg500_for_bbox(
         )
         .map_err(|e| format!("J-EGG500 bathymetry grid creation failed: {e}"))?
         .with_interpolation(interpolation)
-        .with_rotation(rotation_degrees, rotation_center_x, rotation_center_z),
+        .with_rotation(rotation_degrees, rotation_center_x, rotation_center_z)
+        .with_source_points(
+            projected_samples.iter().map(|p| (p.x, p.z, p.depth_m)),
+            MESH_SPACING_M * scale,
+        ),
     ))
 }
 

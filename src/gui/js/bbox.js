@@ -1,5 +1,26 @@
 var map, rsidebar, lsidebar, drawControl, drawnItems = null;
 var jegg500CoverageLayer = null;
+var jegg500SampleLayer = null;
+
+// Raw local source points, coloured by actual depth. Nearby points outside
+// the selected rectangle are shown too, but not counted in its summary.
+function setJegg500Samples(points) {
+    if (!map) return;
+    if (!jegg500SampleLayer) jegg500SampleLayer = L.layerGroup().addTo(map);
+    jegg500SampleLayer.clearLayers();
+    if (!Array.isArray(points)) return;
+    for (var i = 0; i < points.length; i++) {
+        var p = points[i];
+        if (!Array.isArray(p) || p.length !== 3 || !p.every(Number.isFinite)) continue;
+        var depth = p[2];
+        var color = depth <= 5 ? '#51c7ef' : depth <= 15 ? '#2784ce' :
+                    depth <= 30 ? '#184e9e' : '#132658';
+        L.circleMarker([p[0], p[1]], {
+            radius: 3, color: '#ffffff', weight: 0.6,
+            fillColor: color, fillOpacity: 0.95
+        }).bindTooltip(depth + ' m (J-EGG500 source)').addTo(jegg500SampleLayer);
+    }
+}
 var jegg500CoverageLegend = null;
 var jegg500CoverageLegendVisible = false;
 
@@ -1417,6 +1438,9 @@ $(document).ready(function () {
         // J-EGG500 tiles in the selected data directory
         if (event.data && event.data.type === 'setJegg500Coverage') {
             setJegg500Coverage(event.data.tiles);
+        }
+        if (event.data && event.data.type === 'setJegg500Samples') {
+            setJegg500Samples(event.data.points);
         }
 
         // Handle world preview data ready (after generation completes)

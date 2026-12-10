@@ -159,6 +159,7 @@ pub fn run_gui() -> Result<(), String> {
             gui_set_jegg500_path,
             gui_pick_jegg500_directory,
             gui_list_jegg500_tiles,
+            gui_jegg500_samples,
             gui_start_generation,
             gui_get_version,
             gui_get_update_info,
@@ -459,6 +460,59 @@ fn gui_list_jegg500_tiles(path: String) -> Result<Vec<Jegg500TileBounds>, String
 
     tiles.sort_by_key(|tile| (tile.min_lat, tile.min_lon));
     Ok(tiles)
+}
+
+#[derive(serde::Serialize)]
+struct Jegg500SampleSummary {
+    count: usize,
+    min_depth: Option<f32>,
+    max_depth: Option<f32>,
+    points: Vec<[f64; 3]>,
+    display_truncated: bool,
+}
+
+/// Preview actual source points (not the 1-degree filename coverage).
+#[tauri::command]
+fn gui_jegg500_samples(path: String, bbox: [f64; 4]) -> Result<Jegg500SampleSummary, String> {
+    use crate::coordinate_system::geographic::LLBBox;
+    let [south, west, north, east] = bbox;
+    if !bbox.iter().all(|v| v.is_finite()) {
+        return Err("Invalid J-EGG500 preview coordinates".into());
+    }
+    let padded = LLBBox::new(
+        (south - 0.02).max(-90.0), (west - 0.02).max(-180.0),
+        (north + 0.02).min(90.0), (east + 0.02).min(180.0),
+    ).map_err(|e| e.to_string())?;
+    let dir = PathBuf::from(path.trim());
+    if path.trim().is_empty() || !dir.is_dir() {
+        return Err("J-EGG500 directory is unavailable".into());
+    }
+    let mut summary = Jegg500SampleSummary {
+        count: 0, min_depth: None, max_depth: None, points: Vec::new(),
+        display_truncated: false,
+    };
+    for tile in crate::jegg500::overlapping_tile_paths(&dir, &padded) {
+        if !tile.is_file() { continue; }
+        for sample in crate::jegg500::read_tile_file(&tile)? {
+            let inside = sample.lat >= south && sample.lat <= north
+                && sample.lon >= west && sample.lon <= east;
+            if inside {
+                summary.count += 1;
+                summary.min_depth = Some(summary.min_depth.map_or(sample.depth_m, |v| v.min(sample.depth_m)));
+                summary.max_depth = Some(summary.max_depth.map_or(sample.depth_m, |v| v.max(sample.depth_m)));
+            }
+            if sample.lat >= padded.min().lat() && sample.lat <= padded.max().lat()
+                && sample.lon >= padded.min().lng() && sample.lon <= padded.max().lng()
+            {
+                if summary.points.len() < 8000 {
+                    summary.points.push([sample.lat, sample.lon, f64::from(sample.depth_m)]);
+                } else {
+                    summary.display_truncated = true;
+                }
+            }
+        }
+    }
+    Ok(summary)
 }
 
 /// Creates a new Java Edition world in the given base save directory.

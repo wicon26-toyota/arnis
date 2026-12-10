@@ -11,6 +11,8 @@ use crate::floodfill_cache::RoadMaskBitmap;
 use crate::ground::Ground;
 use crate::land_cover::LC_WATER;
 use crate::world_editor::{min_y, terrain_floor_y, WorldEditor};
+use rayon::prelude::*;
+use std::collections::{HashMap, VecDeque};
 
 /// Flat shoal width in chamfer-DT units; slope only starts past it.
 const SHOAL_DT_UNITS: u16 = 9;
@@ -242,6 +244,21 @@ pub struct BathymetryGrid {
     cell_size_blocks: usize,
     interpolation: BathymetryInterpolation,
     rotation: Option<BathymetryRotation>,
+    direct: Option<DirectBathymetry>,
+}
+
+/// Raw projected J-EGG500 points indexed in native-spacing spatial bins.
+/// No nearest-neighbour re-rasterization of source depths in this path.
+#[derive(Clone, Debug)]
+struct DirectBathymetry {
+    bins: HashMap<(i32, i32), Vec<(i32, i32, f32)>>,
+    spacing: f64,
+}
+
+impl DirectBathymetry {
+    fn bin(&self, x: f64, z: f64) -> (i32, i32) {
+        ((x / self.spacing).floor() as i32, (z / self.spacing).floor() as i32)
+    }
 }
 
 /// Rotation applied to the generated world, stored in the form needed to map
@@ -327,6 +344,7 @@ impl BathymetryGrid {
             cell_size_blocks,
             interpolation: BathymetryInterpolation::default(),
             rotation: None,
+            direct: None,
         })
     }
 
@@ -342,6 +360,91 @@ impl BathymetryGrid {
     pub fn with_rotation(mut self, angle_degrees: f64, center_x: f64, center_z: f64) -> Self {
         self.rotation = BathymetryRotation::new(angle_degrees, center_x, center_z);
         self
+    }
+
+    /// Retain the source coordinates for water-aware interpolation during generation.
+    pub(crate) fn with_source_points(
+        mut self,
+        points: impl IntoIterator<Item = (i32, i32, f32)>,
+        spacing: f64,
+    ) -> Self {
+        let mut direct = DirectBathymetry {
+            bins: HashMap::new(),
+            spacing: spacing.max(1.0),
+        };
+        for (x, z, depth) in points {
+            if depth.is_finite() && depth > 0.0 {
+                let key = direct.bin(f64::from(x), f64::from(z));
+                direct.bins.entry(key).or_default().push((x, z, depth));
+            }
+        }
+        self.direct = Some(direct);
+        self
+    }
+
+    /// Inverse-distance interpolation from original projected coordinates.
+    /// A compact support of two source spacings prevents distant extrapolation.
+    /// The predicate rejects paths crossing known land in the selected world.
+    fn direct_depth(
+        &self,
+        x: i32,
+        z: i32,
+        mut visible: impl FnMut(f64, f64) -> bool,
+    ) -> Option<(f32, f64)> {
+        let direct = self.direct.as_ref()?;
+        let (mut sx, mut sz) = (f64::from(x), f64::from(z));
+        if let Some(rotation) = self.rotation {
+            (sx, sz) = rotation.inverse(sx, sz);
+        }
+        let (bx, bz) = direct.bin(sx, sz);
+        let radius = direct.spacing * 2.0;
+        let mut nearest = f64::INFINITY;
+        let mut nearest_depth = 0.0;
+        let mut sum = 0.0;
+        let mut weights = 0.0;
+        for dz in -2..=2 {
+            for dx in -2..=2 {
+                let Some(points) = direct.bins.get(&(bx + dx, bz + dz)) else {
+                    continue;
+                };
+                for &(px, pz, depth) in points {
+                    let (px, pz) = (f64::from(px), f64::from(pz));
+                    let r = (px - sx).hypot(pz - sz);
+                    if r >= radius {
+                        continue;
+                    }
+                    let (wx, wz) = if let Some(rot) = self.rotation {
+                        let dx = px - rot.center_x;
+                        let dz = pz - rot.center_z;
+                        (dx * rot.cos_r + dz * rot.sin_r + rot.center_x,
+                         -dx * rot.sin_r + dz * rot.cos_r + rot.center_z)
+                    } else {
+                        (px, pz)
+                    };
+                    if !visible(wx, wz) {
+                        continue;
+                    }
+                    if r < 1e-6 {
+                        return Some((depth, 0.0));
+                    }
+                    if r < nearest {
+                        nearest = r;
+                        nearest_depth = depth;
+                    }
+                    let w = (1.0 - r / radius).powi(2) / r.powi(2);
+                    sum += w * f64::from(depth);
+                    weights += w;
+                }
+            }
+        }
+        if weights <= 0.0 {
+            return None;
+        }
+        let depth = match self.interpolation {
+            BathymetryInterpolation::Nearest => nearest_depth,
+            BathymetryInterpolation::Bilinear => (sum / weights) as f32,
+        };
+        Some((depth, nearest))
     }
 
     /// Grid width in cells.
@@ -759,6 +862,408 @@ pub fn compute_big_water_field_with_bathymetry_only(
     field
 }
 
+/// Vertical relief is scaled around the shallowest available observation,
+/// rather than multiplying the common depth offset. Fit the entire range
+/// before rasterization so individual deep samples do not saturate.
+#[derive(Clone, Copy, Debug)]
+struct ReliefProfile {
+    min_m: f64,
+    anchor: f64,
+    effective_scale: f64,
+    capacity: u16,
+}
+
+impl ReliefProfile {
+    fn new(min_m: f32, max_m: f32, requested: f64, capacity: u16) -> Self {
+        let min_m = f64::from(min_m);
+        let span = (f64::from(max_m) - min_m).max(0.0);
+        let capacity = capacity.max(1);
+        // Normally keep the shallowest observation at its real depth.
+        // Reserve room for relief when the entire selected region is deep.
+        let anchor = min_m.min((f64::from(capacity) * 0.25).max(1.0)).max(1.0);
+        let effective_scale = if span > 0.0 {
+            requested.min((f64::from(capacity) - anchor).max(0.0) / span)
+        } else {
+            requested
+        };
+        Self { min_m, anchor, effective_scale, capacity }
+    }
+
+    fn depth_at(self, metres: f32) -> u16 {
+        (self.anchor + (f64::from(metres) - self.min_m) * self.effective_scale)
+            .round()
+            .clamp(1.0, f64::from(self.capacity)) as u16
+    }
+}
+
+/// Two-pass distance-envelope transform. The output never exceeds the
+/// measured/target depths. Eight-neighbour differences are at most one
+/// block, including at data gaps and at the land-water boundary. No land
+/// is excavated and no missing data are presented as measured bathymetry.
+fn limit_relief_slopes(depths: &mut [u16], width: usize, height: usize) {
+    if width == 0 || height == 0 {
+        return;
+    }
+    for z in 0..height {
+        for x in 0..width {
+            let i = z * width + x;
+            let mut v = depths[i];
+            if x > 0 {
+                v = v.min(depths[i - 1].saturating_add(1));
+            }
+            if z > 0 {
+                v = v.min(depths[i - width].saturating_add(1));
+                if x > 0 {
+                    v = v.min(depths[i - width - 1].saturating_add(1));
+                }
+                if x + 1 < width {
+                    v = v.min(depths[i - width + 1].saturating_add(1));
+                }
+            }
+            depths[i] = v;
+        }
+    }
+    for z in (0..height).rev() {
+        for x in (0..width).rev() {
+            let i = z * width + x;
+            let mut v = depths[i];
+            if x + 1 < width {
+                v = v.min(depths[i + 1].saturating_add(1));
+            }
+            if z + 1 < height {
+                v = v.min(depths[i + width].saturating_add(1));
+                if x > 0 {
+                    v = v.min(depths[i + width - 1].saturating_add(1));
+                }
+                if x + 1 < width {
+                    v = v.min(depths[i + width + 1].saturating_add(1));
+                }
+            }
+            depths[i] = v;
+        }
+    }
+}
+
+/// Linear exaggeration operates on the actual water cells, not the full
+/// degree tile. Missing cells seed the transition at their fallback depth;
+/// land seeds it at zero. Both retain their existing generation behavior.
+fn apply_linear_relief(
+    field: &mut BigWaterField,
+    ground: &Ground,
+    xzbbox: &XZBBox,
+    bathymetry: &BathymetryGrid,
+    requested_scale: f64,
+    max_blocks: u16,
+) {
+    let total = field.width * field.height;
+    let (off_x, off_z) = (xzbbox.min_x(), xzbbox.min_z());
+    let mut min_m = f32::INFINITY;
+    let mut max_m = f32::NEG_INFINITY;
+    let mut water_cells = 0usize;
+    let mut measured_cells = 0usize;
+    // A byte per cell distinguishes land, fallback and valid source data.
+    let mut kinds = vec![0u8; total];
+    for (i, kind) in kinds.iter_mut().enumerate() {
+        let x = field.min_x + (i % field.width) as i32;
+        let z = field.min_z + (i / field.width) as i32;
+        if ground.cover_class(XZPoint::new(x - off_x, z - off_z)) != LC_WATER {
+            continue;
+        }
+        water_cells += 1;
+        *kind = 1;
+        if let Some(m) = bathymetry.sample_depth_m(x, z) {
+            min_m = min_m.min(m);
+            max_m = max_m.max(m);
+            measured_cells += 1;
+            *kind = 2;
+        }
+    }
+    if measured_cells == 0 {
+        eprintln!("J-EGG500 relief: 0/{water_cells} water cells covered; using fallback");
+        return;
+    }
+    let floor = terrain_floor_y().max(min_y());
+    let capacity = (crate::ground::BATHYMETRY_SEA_LEVEL_Y - floor - 1)
+        .clamp(1, MAX_WATER_DEPTH)
+        .min(i32::from(max_blocks)) as u16;
+    let profile = ReliefProfile::new(min_m, max_m, requested_scale, capacity);
+    let mut targets = vec![0u16; total];
+    for (i, &kind) in kinds.iter().enumerate() {
+        targets[i] = match kind {
+            2 => {
+                let x = field.min_x + (i % field.width) as i32;
+                let z = field.min_z + (i / field.width) as i32;
+                // Same immutable grid and coordinates as the first pass.
+                bathymetry.sample_depth_m(x, z)
+                    .map(|m| profile.depth_at(m))
+                    .unwrap_or(1)
+            }
+            1 => (u16::from(nibble_get(&field.depth, i)) + 1).min(capacity),
+            _ => 0,
+        };
+    }
+    // Limit the transition rather than carving a vertical wall down from
+    // the shoreline or abruptly falling back to six-block legacy depths.
+    let mut depths = targets.clone();
+    limit_relief_slopes(&mut depths, field.width, field.height);
+    let mut adjusted = 0usize;
+    let mut actual_min = u16::MAX;
+    let mut actual_max = 0u16;
+    for (i, &kind) in kinds.iter().enumerate() {
+        if kind != 2 {
+            depths[i] = 0; // Never claim fallback or land as source data.
+            continue;
+        }
+        depths[i] = depths[i].max(1);
+        adjusted += usize::from(depths[i] < targets[i]);
+        actual_min = actual_min.min(depths[i]);
+        actual_max = actual_max.max(depths[i]);
+    }
+    field.bathymetry_depth_blocks = Some(depths);
+    eprintln!(
+        "J-EGG500 relief: {measured_cells}/{water_cells} water cells covered; source={min_m:.2}..{max_m:.2} m; requested={requested_scale:.3}x; effective={:.3}x; anchor={:.2} blocks; capacity={capacity}; final={actual_min}..{actual_max} blocks; slope-limited cells={adjusted}",
+        profile.effective_scale, profile.anchor
+    );
+    if profile.effective_scale + 1e-9 < requested_scale {
+        eprintln!("Warning: J-EGG500 relief scale reduced uniformly to preserve the depth differences within the world floor");
+    }
+}
+
+// 4-neighbour distance on water only. A land barrier cannot carry a source
+// or a coastal estimate into a different water body.
+fn coastal_distances(
+    mask: &[u8],
+    width: usize,
+    height: usize,
+    seeds: impl IntoIterator<Item = usize>,
+    limit: u32,
+) -> (Vec<u32>, Vec<u32>) {
+    let mut distance = vec![u32::MAX; mask.len()];
+    let mut origin = vec![u32::MAX; mask.len()];
+    let mut queue = VecDeque::new();
+    for i in seeds {
+        distance[i] = 0;
+        origin[i] = i as u32;
+        queue.push_back(i);
+    }
+    while let Some(i) = queue.pop_front() {
+        let d = distance[i];
+        if d >= limit {
+            continue;
+        }
+        let source = origin[i];
+        for_each_neighbor(i, width, height, |j| {
+            if mask[j] == 2 && distance[j] == u32::MAX {
+                distance[j] = d + 1;
+                origin[j] = source;
+                queue.push_back(j);
+            }
+        });
+    }
+    (distance, origin)
+}
+
+/// Shelf depths are quantized BEFORE multiplication. Preserve complete shelves
+/// even when the world floor cannot accommodate the requested maximum depth.
+/// A zero-metre coastal band gets one water block, not a dry hole.
+fn shelf_depth(metres: f32, compression: DepthCompression, capacity: u16) -> (u16, bool) {
+    let capacity = capacity.max(1);
+    let (base, scale, limit) = match compression {
+        DepthCompression::Linear { scale, max_blocks } =>
+            (f64::from(metres), scale, capacity.min(max_blocks)),
+        DepthCompression::Nonlinear { params, scale } =>
+            (params.unrounded_blocks(metres), scale, capacity),
+    };
+    let limit = limit.max(1);
+    if !base.is_finite() || !scale.is_finite() || scale <= 0.0 {
+        return (1, false);
+    }
+    if scale < 1.0 {
+        let wanted = compression.compress_meters(metres);
+        return (wanted.max(1).min(limit), wanted > limit);
+    }
+    let tier = base.max(0.0).round();
+    let wanted = (tier * scale).round();
+    // Choose the largest whole shelf that fits, instead of making a partial
+    // final shelf at the bedrock limit.
+    let mut max_tier = (f64::from(limit) / scale).floor();
+    if ((max_tier + 1.0) * scale).round() <= f64::from(limit) {
+        max_tier += 1.0;
+    }
+    let actual = (tier.min(max_tier) * scale).round().max(1.0) as u16;
+    (actual.min(limit), wanted > f64::from(limit))
+}
+
+/// Original sample positions -> compact IDW -> coast constraint -> unrestricted
+/// water-only gap extension -> quantized shelves. Depths outside source support
+/// are estimates, not additional J-EGG500 observations.
+fn apply_coastal_bathymetry(
+    field: &mut BigWaterField,
+    ground: &Ground,
+    xzbbox: &XZBBox,
+    bathymetry: &BathymetryGrid,
+    compression: DepthCompression,
+) {
+    let total = field.width * field.height;
+    if total == 0 {
+        return;
+    }
+    // Bound the extra full-resolution buffers (approximately 30 bytes/cell
+    // at peak, plus the BFS queue). Avoid an unbounded allocation on huge maps.
+    if total > 32_000_000 {
+        eprintln!("Warning: coastal bathymetry exceeds 32 million cells; use a smaller bbox or horizontal scale. Legacy water retained.");
+        return;
+    }
+    let direct = bathymetry.direct.as_ref().expect("direct source index");
+    let (w, h) = (field.width, field.height);
+    let (off_x, off_z) = (xzbbox.min_x(), xzbbox.min_z());
+    let (min_x, min_z) = (field.min_x, field.min_z);
+    let position = |i: usize| (min_x + (i % w) as i32, min_z + (i / w) as i32);
+    // 0 = outside generated area; 1 = land; 2 = water.
+    let mask: Vec<u8> = (0..total)
+        .map(|i| {
+            let (x, z) = position(i);
+            if !ground.is_in_rotated_bounds(x, z) {
+                0
+            } else if ground.cover_class(XZPoint::new(x - off_x, z - off_z)) == LC_WATER {
+                2
+            } else {
+                1
+            }
+        })
+        .collect();
+    let shore_seeds = (0..total).filter(|&i| {
+        if mask[i] != 2 {
+            return false;
+        }
+        let mut land = false;
+        for_each_neighbor(i, w, h, |j| land |= mask[j] == 1);
+        land
+    });
+    let (shore, shore_origin) = coastal_distances(&mask, w, h, shore_seeds, u32::MAX);
+    drop(shore_origin);
+    let mut source = vec![f32::NAN; total];
+    let mut coastal = vec![false; total];
+    // Sample original coordinates, not a second 500 m grid. Check the
+    // intervening water mask at roughly 25 m intervals. Outside-bbox portions
+    // cannot be validated; those estimates are reported as uncertain.
+    source.par_iter_mut().zip(coastal.par_iter_mut()).enumerate().for_each(
+        |(i, (value, estimated))| {
+            if mask[i] != 2 {
+                return;
+            }
+            let (x, z) = position(i);
+            let visible = |px: f64, pz: f64| {
+                let dx = px - f64::from(x);
+                let dz = pz - f64::from(z);
+                let steps = (dx.hypot(dz) / (direct.spacing / 20.0).max(1.0))
+                    .ceil().max(1.0) as usize;
+                for step in 1..=steps {
+                    let t = step as f64 / steps as f64;
+                    let lx = (f64::from(x) + dx * t).round() as i32 - min_x;
+                    let lz = (f64::from(z) + dz * t).round() as i32 - min_z;
+                    if lx >= 0 && lz >= 0 && (lx as usize) < w && (lz as usize) < h {
+                        if mask[lz as usize * w + lx as usize] == 1 {
+                            return false;
+                        }
+                    }
+                }
+                true
+            };
+            if let Some((m, r)) = bathymetry.direct_depth(x, z, visible) {
+                let coast = f64::from(shore[i]);
+                let factor = if r < 1e-6 || shore[i] == u32::MAX {
+                    1.0
+                } else {
+                    coast / (coast + r)
+                };
+                *value = (f64::from(m) * factor) as f32;
+                *estimated = factor < 0.999;
+            }
+        },
+    );
+    let water = mask.iter().filter(|&&v| v == 2).count();
+    let support = source.iter().filter(|v| v.is_finite()).count();
+    let shore_estimated = coastal.iter().filter(|&&v| v).count();
+    drop(coastal);
+    if support == 0 {
+        eprintln!("Warning: J-EGG500: no nearby usable samples; sea-level water will use an explicitly estimated coastal profile.");
+    }
+    // No distance cutoff, no blend back to legacy: every water cell in a
+    // component containing source support receives an extrapolated depth.
+    let (distance, origin) = coastal_distances(
+        &mask, w, h, (0..total).filter(|&i| source[i].is_finite()), u32::MAX,
+    );
+    let capacity = (crate::ground::BATHYMETRY_SEA_LEVEL_Y - terrain_floor_y().max(min_y()) - 1)
+        .clamp(1, MAX_WATER_DEPTH) as u16;
+    let mut result = vec![0u16; total];
+    let mut extended = 0usize;
+    let mut synthetic = 0usize;
+    let mut inland_legacy = 0usize;
+    let mut clipped = 0usize;
+    let mut max_depth = 0u16;
+    let mut min_depth = u16::MAX;
+    let datum = crate::ground::BATHYMETRY_SEA_LEVEL_Y;
+    for i in 0..total {
+        if mask[i] != 2 {
+            continue;
+        }
+        let metres = if distance[i] == u32::MAX {
+            // Unconnected components have no source constraint. Do not pass
+            // depths across land or excavate elevated inland lakes. For
+            // sea-level components explicitly estimate a 0..5m coastal
+            // profile; this is NOT measured J-EGG500 terrain.
+            let (x, z) = position(i);
+            let coord = XZPoint::new(x - off_x, z - off_z);
+            if (ground.water_level(coord) - datum).abs() > 2 {
+                inland_legacy += 1;
+                continue;
+            }
+            synthetic += 1;
+            if shore[i] == u32::MAX {
+                5.0
+            } else {
+                (5.0 * f64::from(shore[i]) / direct.spacing).min(5.0) as f32
+            }
+        } else {
+            let seed = origin[i] as usize;
+            let mut m = source[seed];
+            if distance[i] > 0 {
+                extended += 1;
+                // Inherit the closest water-connected source. Taper only
+                // towards a nearer coastline, never towards legacy depth.
+                if shore[i] == 0 {
+                    m = 0.0;
+                } else if shore[i] < shore[seed] && shore[seed] > 0
+                    && shore[seed] != u32::MAX
+                {
+                    m *= shore[i] as f32 / shore[seed] as f32;
+                }
+            }
+            m
+        };
+        let (depth, limited) = shelf_depth(metres, compression, capacity);
+        clipped += usize::from(limited);
+        result[i] = depth;
+        min_depth = min_depth.min(depth);
+        max_depth = max_depth.max(depth);
+    }
+    let applied = water.saturating_sub(inland_legacy);
+    if applied == 0 {
+        min_depth = 0;
+    }
+    eprintln!(
+        "J-EGG500 shelves: water={water}, applied={applied}, source-supported={support}, coast-estimated={shore_estimated}, gap-extended={extended}, synthetic-sea={synthetic}, inland-legacy={inland_legacy}, floor-clipped={clipped}, final={min_depth}..{max_depth} blocks; extrapolated/synthetic depths are estimates"
+    );
+    if clipped > 0 {
+        eprintln!("Warning: shelf depth exceeds world capacity={capacity}; complete shelves only. Enable extended Java height or reduce the multiplier.");
+    }
+    if synthetic > 0 {
+        eprintln!("Warning: {synthetic} sea-level cells belong to components without source support; synthetic coastal profile used.");
+    }
+    field.bathymetry_depth_blocks = Some(result);
+}
+
 fn apply_bathymetry_overrides(
     field: &mut BigWaterField,
     ground: &Ground,
@@ -770,6 +1275,20 @@ fn apply_bathymetry_overrides(
         Some(total) if total > 0 => total,
         _ => return,
     };
+
+    if bathymetry.direct.is_some() {
+        apply_coastal_bathymetry(field, ground, xzbbox, bathymetry, compression);
+        return;
+    }
+
+    // Keep 1:1 and compression modes unchanged. Linear exaggeration uses
+    // the relative relief profile and never clips each sample independently.
+    if let DepthCompression::Linear { max_blocks, scale } = compression {
+        if scale.is_finite() && scale > 1.0 && max_blocks > 0 {
+            apply_linear_relief(field, ground, xzbbox, bathymetry, scale, max_blocks);
+            return;
+        }
+    }
 
     let mut overrides = vec![0u16; total];
     let off_x = xzbbox.min_x();
@@ -960,29 +1479,32 @@ pub fn carve_water_column(
     // Measured depth is relative to the fixed sea datum. The legacy field
     // counts extra blocks below the local water surface. Convert to its
     // inclusive fill convention so DEM water-level noise cannot shift the bed.
-    let extra =
-        if let (Some(datum), Some(measured)) = (bwf.sea_datum_y, bwf.measured_depth_at(x, z)) {
-            measured - 1 + water_y - datum
-        } else {
-            depth
-        };
+    let extra = if let (Some(datum), Some(measured)) =
+        (bwf.sea_datum_y, bwf.measured_depth_at(x, z))
+    {
+        measured - 1 + water_y - datum
+    } else {
+        depth
+    };
     let depth = extra
         .clamp(0, MAX_WATER_DEPTH)
         .min((water_y - floor - 2).max(0));
     editor.fill_column_absolute(WATER, x, z, water_y - depth, water_y, false);
     clear_stranded_vegetation(editor, x, z, water_y);
     let bed_y = water_y - depth - 1;
+    // Raw/estimated bathymetry shelves must not be raised by decorative dunes.
+    let underwater_detail = bwf.underwater_detail && bwf.measured_depth_at(x, z).is_none();
 
     // Keep the bed plain near causeways so blobs/dunes/veg don't clutter piers.
     // Data-only mode skips the bridge probe as well as the decoration.
-    let near_bridge = bwf.underwater_detail
+    let near_bridge = underwater_detail
         && depth >= 2
         && !road_mask.is_empty()
         && bridge_adjacent(road_mask, x, z);
 
     // Layered bed: gravel base with noise-driven sand/clay/dirt patches over
     // stone. Data-only mode uses a plain depth-keyed material instead.
-    let (top_block, under_block) = if !bwf.underwater_detail {
+    let (top_block, under_block) = if !underwater_detail {
         if depth <= 1 {
             (SAND, SANDSTONE)
         } else {
@@ -1059,13 +1581,13 @@ pub fn carve_water_column(
 
     // Dunes return their crest so veg plants on top instead of inside them.
     // 7x7 body max is sampled lazily; depth 1 always yields amp 0, skip it too.
-    let bump = if bwf.underwater_detail && depth >= 2 && !near_bridge {
+    let bump = if underwater_detail && depth >= 2 && !near_bridge {
         let amp = dune_amp(bwf.body_max_7x7(x, z), depth);
         place_underwater_dunes(editor, x, z, water_y, bed_y, amp, top_block)
     } else {
         0
     };
-    if bwf.underwater_detail && depth >= 3 && !near_bridge {
+    if underwater_detail && depth >= 3 && !near_bridge {
         place_underwater_vegetation(editor, x, z, water_y, bed_y + bump, depth);
     }
 }
@@ -1339,6 +1861,16 @@ pub fn carve_lc_water_region(
             }
             let mut water_y = ground.water_level(coord);
             let ground_y = editor.get_ground_level(x, z);
+            if let Some(datum) = bwf.sea_datum_y {
+                if bwf.measured_depth_at(x, z).is_some()
+                    && (water_y - datum).abs() <= 2
+                    && ground_y <= datum + 2
+                {
+                    // A small DEM step is not a hole in the seabed.
+                    carve_water_column(editor, x, z, datum, bwf.depth_at(x, z), road_mask, bwf);
+                    continue;
+                }
+            }
             if ground_y > water_y {
                 // A bank cell the snap pulled below its terrain: skip. Interior water
                 // above a dip is a step inside the body: keep it at its own level.
@@ -1439,10 +1971,7 @@ mod tests {
         assert_eq!(compression.compress_meters(100.0), 100);
         assert_eq!(compression.compress_meters(255.0), 255);
         assert_eq!(compression.compress_meters(1_000.0), 1000);
-        assert_eq!(
-            compression.compress_meters(100_000.0),
-            MAX_WATER_DEPTH as u16
-        );
+        assert_eq!(compression.compress_meters(100_000.0), MAX_WATER_DEPTH as u16);
         assert_eq!(compression.compress_meters(-1.0), 0);
         assert_eq!(compression.compress_meters(f32::NAN), 0);
         assert_eq!(compression.compress_meters(f32::INFINITY), 0);
@@ -1453,10 +1982,7 @@ mod tests {
         let linear_2x = DepthCompression::linear_with_scale(2.0);
         assert_eq!(linear_2x.compress_meters(10.0), 20);
         assert_eq!(linear_2x.compress_meters(200.0), 400);
-        assert_eq!(
-            DepthCompression::linear_with_scale(20.0).compress_meters(50.0),
-            1000
-        );
+        assert_eq!(DepthCompression::linear_with_scale(20.0).compress_meters(50.0), 1000);
 
         let linear_half = DepthCompression::linear_with_scale(0.5);
         assert_eq!(linear_half.compress_meters(10.0), 5);
@@ -1468,10 +1994,98 @@ mod tests {
         let profile = DepthCompression::nonlinear_with_scale(20.0);
         assert_eq!(profile.compress_meters(1.0), 6);
         assert_eq!(profile.compress_meters(2.0), 13);
-        assert_eq!(
-            DepthCompression::nonlinear_with_scale(0.5).compress_meters(100.0),
-            11
-        );
+        assert_eq!(DepthCompression::nonlinear_with_scale(0.5).compress_meters(100.0), 11);
+    }
+
+    #[test]
+    fn direct_source_interpolation_preserves_points_and_midpoint() {
+        let grid = BathymetryGrid::new(vec![f32::NAN], 1, 1, 0, 0, 500)
+            .unwrap()
+            .with_source_points([(100, 100, 5.0), (600, 100, 15.0)], 500.0);
+        assert_eq!(grid.direct_depth(100, 100, |_, _| true), Some((5.0, 0.0)));
+        assert_eq!(grid.direct_depth(600, 100, |_, _| true), Some((15.0, 0.0)));
+        assert!((grid.direct_depth(350, 100, |_, _| true).unwrap().0 - 10.0).abs() < 1e-5);
+        assert!(grid.direct_depth(3000, 100, |_, _| true).is_none());
+        assert_eq!(grid.direct_depth(350, 100, |px, _| px < 300.0).unwrap().0, 5.0);
+    }
+
+    #[test]
+    fn shelf_quantizes_before_scaling() {
+        for scale in [5.0, 10.0, 20.0, 50.0] {
+            let c = DepthCompression::linear_with_scale(scale);
+            for depth in [1.1, 1.4, 1.6, 2.2, 3.0, 5.0, 6.0] {
+                let (actual, clipped) = shelf_depth(depth, c, 2094);
+                assert_eq!(actual, (f64::from(depth).round() * scale) as u16);
+                assert!(!clipped);
+            }
+        }
+        let c = DepthCompression::linear_with_scale(20.0);
+        assert_eq!(shelf_depth(0.1, c, 2094), (1, false));
+        assert_eq!(shelf_depth(6.0, c, 126), (120, false));
+        assert_eq!(shelf_depth(7.0, c, 126), (120, true));
+        assert_eq!(shelf_depth(10.0, c, 2094), (200, false));
+    }
+
+    #[test]
+    fn shelf_gap_extension_has_no_distance_cutoff() {
+        let mask = vec![2; 6001];
+        let (dist, origin) = coastal_distances(&mask, 6001, 1, [0], u32::MAX);
+        assert_eq!(dist[6000], 6000);
+        assert_eq!(origin[6000], 0);
+    }
+
+    #[test]
+    fn coastal_distance_does_not_cross_land() {
+        let mask = vec![2, 2, 1, 2, 2];
+        let (d, origin) = coastal_distances(&mask, 5, 1, [0], 100);
+        assert_eq!(d, vec![0, 1, u32::MAX, u32::MAX, u32::MAX]);
+        assert_eq!(origin[1], 0);
+        assert_eq!(origin[3], u32::MAX);
+    }
+
+    #[test]
+    fn relief_scale_multiplies_depth_difference_not_offset() {
+        for scale in [5.0, 20.0] {
+            let p = ReliefProfile::new(10.0, 30.0, scale, 2094);
+            assert_eq!(p.depth_at(10.0), 10);
+            assert_eq!(p.depth_at(11.0) - p.depth_at(10.0), scale as u16);
+            assert_eq!(p.depth_at(30.0), 10 + 20 * scale as u16);
+        }
+    }
+
+    #[test]
+    fn relief_fits_range_without_independent_clipping() {
+        let p = ReliefProfile::new(10.0, 110.0, 50.0, 2094);
+        assert!(p.effective_scale < 50.0);
+        assert_eq!(p.depth_at(10.0), 10);
+        assert_eq!(p.depth_at(110.0), 2094);
+        assert!(p.depth_at(90.0) < p.depth_at(100.0));
+        assert!(p.depth_at(100.0) < p.depth_at(110.0));
+    }
+
+    #[test]
+    fn relief_interpolated_profile_keeps_scaled_sample_differences() {
+        let grid = BathymetryGrid::new(vec![10.0, 11.0, 12.0], 3, 1, 0, 0, 500).unwrap();
+        for scale in [5.0, 20.0] {
+            let p = ReliefProfile::new(10.0, 12.0, scale, 2094);
+            let mut values: Vec<u16> = (0..1500)
+                .map(|x| p.depth_at(grid.sample_depth_m(x, 250).unwrap()))
+                .collect();
+            limit_relief_slopes(&mut values, 1500, 1);
+            assert_eq!(values[750] - values[250], scale as u16);
+            assert_eq!(values[1250] - values[750], scale as u16);
+            assert!(values.windows(2).all(|w| w[0].abs_diff(w[1]) <= 1));
+        }
+    }
+
+    #[test]
+    fn relief_tapers_at_land_and_missing_data_without_excavating_land() {
+        let mut row = vec![0, 20, 20, 20, 20, 6];
+        limit_relief_slopes(&mut row, 6, 1);
+        assert_eq!(row, vec![0, 1, 2, 3, 4, 5]);
+        let mut row = vec![6, 100, 100, 100, 100, 6];
+        limit_relief_slopes(&mut row, 6, 1);
+        assert_eq!(row, vec![6, 7, 8, 8, 7, 6]);
     }
 
     #[test]

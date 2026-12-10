@@ -1617,6 +1617,47 @@ let luantiSavePath = "";
 let jegg500Dir = "";
 let jegg500CoverageTiles = [];
 let jegg500CoverageRequest = 0;
+let jegg500SampleRequest = 0;
+let jegg500SampleTimer = null;
+
+function scheduleJegg500Samples() {
+  const request = ++jegg500SampleRequest;
+  clearTimeout(jegg500SampleTimer);
+  const status = document.getElementById('jegg500-source-summary');
+  const frame = getMapFrame();
+  const send = points => frame?.contentWindow?.postMessage(
+    { type: 'setJegg500Samples', points }, '*'
+  );
+  send([]);
+  const toggle = document.getElementById('jegg500-enabled-toggle');
+  const path = document.getElementById('jegg500-dir-input')?.value.trim() || '';
+  const coords = selectedBBox.trim().split(/[,\s]+/).map(Number);
+  if (selectedCelestialBody !== 'earth' || !toggle?.checked || !path ||
+      coords.length !== 4 || !coords.every(Number.isFinite) ||
+      coords[0] >= coords[2] || coords[1] >= coords[3]) {
+    if (status) status.hidden = true;
+    return;
+  }
+  if (status) { status.hidden = false; status.textContent = 'J-EGG500: checking source points...'; }
+  jegg500SampleTimer = setTimeout(async () => {
+    try {
+      const summary = await invoke('gui_jegg500_samples', { path, bbox: coords });
+      if (request !== jegg500SampleRequest) return;
+      send(summary.points || []);
+      if (status) {
+        status.textContent = summary.count === 0
+          ? 'J-EGG500: 0 points in selection — estimated seabed only'
+          : 'J-EGG500: ' + summary.count + ' points, ' + summary.min_depth +
+            '–' + summary.max_depth + ' m' +
+            (summary.min_depth === summary.max_depth ? ' (constant source depth)' : '') +
+            (summary.display_truncated ? ' (map points limited)' : '');
+      }
+    } catch (error) {
+      if (request !== jegg500SampleRequest) return;
+      if (status) status.textContent = 'J-EGG500: source check failed: ' + String(error);
+    }
+  }, 250);
+}
 
 const SAVE_PATHS = {
   java: {
@@ -1767,6 +1808,7 @@ function pushJegg500CoverageToMap() {
 // J-EGG500 enabled, and a non-empty directory. Filename scanning happens once
 // per path/toggle change, not on map pan or zoom.
 async function refreshJegg500Coverage() {
+  scheduleJegg500Samples();
   const toggle = document.getElementById('jegg500-enabled-toggle');
   const path = jegg500Dir.trim();
   const enabled = selectedCelestialBody === 'earth' && toggle && toggle.checked && path;
@@ -1913,6 +1955,7 @@ function handleBboxInput() {
         // Update the info text and mark custom input as valid
         customBBoxValid = true;
         selectedBBox = bboxText.replace(/,/g, ' '); // Convert to space format for consistency
+        scheduleJegg500Samples();
         setBboxSelectionInfo(bboxSelectionInfo, "custom_selection_confirmed", "#7bd864");
 
         // Reset rotation when bbox changes via manual input
@@ -2052,6 +2095,7 @@ function displayBboxInfoText(bboxText) {
   // Map selection always takes priority - clear custom input and update selectedBBox
   selectedBBox = mapSelectedBBox;
   customBBoxValid = false;
+  scheduleJegg500Samples();
 
   // Reset rotation when bbox changes
   if (typeof window.updateRotation === 'function') {
@@ -2070,6 +2114,7 @@ function displayBboxInfoText(bboxText) {
       selectedBBox = "";
     }
     window.arnisPreview3D?.onBboxCleared();
+    scheduleJegg500Samples();
     return;
   }
 

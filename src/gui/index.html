@@ -43,6 +43,7 @@
                 </button>
                 <button type="button" class="settings-button" onclick="openSettings()" aria-label="Settings">
                     <svg xmlns="http://www.w3.org/2000/svg" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"></path><circle cx="12" cy="12" r="3"></circle></svg>
+                    <span>Settings</span>
                 </button>
               </div>
               <div class="button-block-row">
@@ -58,6 +59,7 @@
               </div>
             </div>
             <span id="bbox-selection-info" class="bbox-selection-text" data-localize="select_area_prompt">Select an area on the map using the tools.</span>
+              <div id="jegg500-source-summary" style="font-size:12px; margin-top:4px; color:#fecc44;" role="status" hidden></div>
 
             <!-- Mini 3D terrain preview (rendered via the map's terrain button, click to expand) -->
             <div id="preview3d-mini" class="preview3d-mini" style="display: none;" title="Click to expand 3D preview">
@@ -405,7 +407,7 @@
         <div class="settings-row">
           <label for="water-depth-scale-input">
             <span data-localize="water_depth_scale">Water Depth Scale</span>
-            <span class="tooltip-icon" data-tooltip="Multiplier for J-EGG500 depth. 1.0 is the default mapping; up to 50.0 exaggerates trenches (deep water requires extended Java height), and down to 0.1 compresses shallow shelves. Applies to both linear and nonlinear modes.">?</span>
+            <span class="tooltip-icon" data-tooltip="For factors of 1 or greater, depth is rounded before multiplying. Linear mode makes one-metre J-EGG500 depth bands into shelves of the selected height. Nonlinear mode makes shelves in compressed-depth units. Complete shelves are clipped at the world floor; enable extended Java height for deep water.">?</span>
           </label>
           <div class="settings-control">
             <input type="number" id="water-depth-scale-input" name="water-depth-scale-input" min="0.1" max="50.0" step="0.1" value="1.0">
