@@ -1946,7 +1946,14 @@ fn seal_adjacent_land_wall(
         let top_y = land_y.max(water_y) - 1;
         if top_y >= bed_y {
             for y in bed_y..=top_y {
-                editor.set_block_absolute(STONE, nx, y, nz, Some(&[AIR]), None);
+                let block = if y >= top_y - 1 && y <= water_y {
+                    SAND
+                } else if y >= top_y - 3 {
+                    DIRT
+                } else {
+                    STONE
+                };
+                editor.set_block_absolute(block, nx, y, nz, Some(&[AIR]), None);
             }
         }
     }
