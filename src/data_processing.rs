@@ -665,7 +665,14 @@ pub fn generate_world_with_options(
         } else {
             JeggInterpolation::NearestCell
         };
-        let compression = if args.linear_water_depth {
+        // A requested exaggeration must scale actual metre tiers, not
+        // logarithmically compressed shallow-water values. Keep nonlinear
+        // compression available at scale <= 1.
+        let use_linear_shelves = args.linear_water_depth || args.water_depth_scale > 1.0;
+        if use_linear_shelves && !args.linear_water_depth {
+            println!("J-EGG500: scale > 1 uses real-metre shelves automatically (overrides logarithmic compression)");
+        }
+        let compression = if use_linear_shelves {
             DepthCompression::linear_with_scale(args.water_depth_scale)
         } else {
             DepthCompression::nonlinear_with_scale(args.water_depth_scale)
@@ -678,7 +685,7 @@ pub fn generate_world_with_options(
                 println!(
                     "J-EGG500: water depth scale={:.2}, linear={}, solid ground={}",
                     args.water_depth_scale,
-                    args.linear_water_depth,
+                    use_linear_shelves,
                     args.solid_ground()
                 );
                 if args.legacy_water_depth {

@@ -418,16 +418,16 @@ pub fn load_jegg500_for_bbox(
     // Read neighbouring tiles as well: a narrow world may have no points
     // inside it, but nearby offshore observations can constrain estimates.
     let padded = LLBBox::new(
-        (llbbox.min().lat() - 0.02).max(-90.0),
-        (llbbox.min().lng() - 0.02).max(-180.0),
-        (llbbox.max().lat() + 0.02).min(90.0),
-        (llbbox.max().lng() + 0.02).min(180.0),
+        (llbbox.min().lat() - 0.08).max(-90.0),
+        (llbbox.min().lng() - 0.08).max(-180.0),
+        (llbbox.max().lat() + 0.08).min(90.0),
+        (llbbox.max().lng() + 0.08).min(180.0),
     ).map_err(|e| format!("J-EGG500 padded bbox: {e}"))?;
     let tile_paths = overlapping_tile_paths(&config.base_dir, &padded);
     let mut inside_count = 0usize;
     let mut inside_min = f32::INFINITY;
     let mut inside_max = f32::NEG_INFINITY;
-    let margin = (MESH_SPACING_M * scale * 2.0).ceil() as i32;
+    let margin = (MESH_SPACING_M * scale * 8.0).ceil() as i32;
 
     for path in &tile_paths {
         if !path.exists() {

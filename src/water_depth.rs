@@ -389,6 +389,16 @@ impl BathymetryGrid {
         &self,
         x: i32,
         z: i32,
+        visible: impl FnMut(f64, f64) -> bool,
+    ) -> Option<(f32, f64)> {
+        self.direct_depth_with_radius(x, z, 2, visible)
+    }
+
+    fn direct_depth_with_radius(
+        &self,
+        x: i32,
+        z: i32,
+        radius_cells: i32,
         mut visible: impl FnMut(f64, f64) -> bool,
     ) -> Option<(f32, f64)> {
         let direct = self.direct.as_ref()?;
@@ -397,13 +407,13 @@ impl BathymetryGrid {
             (sx, sz) = rotation.inverse(sx, sz);
         }
         let (bx, bz) = direct.bin(sx, sz);
-        let radius = direct.spacing * 2.0;
+        let radius = direct.spacing * f64::from(radius_cells);
         let mut nearest = f64::INFINITY;
         let mut nearest_depth = 0.0;
         let mut sum = 0.0;
         let mut weights = 0.0;
-        for dz in -2..=2 {
-            for dx in -2..=2 {
+        for dz in -radius_cells..=radius_cells {
+            for dx in -radius_cells..=radius_cells {
                 let Some(points) = direct.bins.get(&(bx + dx, bz + dz)) else {
                     continue;
                 };
@@ -1063,35 +1073,51 @@ fn coastal_distances(
     (distance, origin)
 }
 
-/// Shelf depths are quantized BEFORE multiplication. Preserve complete shelves
-/// even when the world floor cannot accommodate the requested maximum depth.
-/// A zero-metre coastal band gets one water block, not a dry hole.
-fn shelf_depth(metres: f32, compression: DepthCompression, capacity: u16) -> (u16, bool) {
-    let capacity = capacity.max(1);
-    let (base, scale, limit) = match compression {
-        DepthCompression::Linear { scale, max_blocks } =>
-            (f64::from(metres), scale, capacity.min(max_blocks)),
-        DepthCompression::Nonlinear { params, scale } =>
-            (params.unrounded_blocks(metres), scale, capacity),
-    };
-    let limit = limit.max(1);
-    if !base.is_finite() || !scale.is_finite() || scale <= 0.0 {
-        return (1, false);
+/// One globally fitted shelf profile, preserving relative depth differences.
+/// When necessary, remove a common depth offset before reducing the shelf
+/// height. Never independently saturate each deep tier at the world floor.
+#[derive(Clone, Copy, Debug)]
+struct ShelfProfile {
+    offset: f64,
+    step: f64,
+    capacity: u16,
+}
+
+impl ShelfProfile {
+    fn new(min_tier: f64, max_tier: f64, requested: f64, capacity: u16) -> Self {
+        let capacity = capacity.max(1);
+        let requested = requested.max(0.1);
+        let cap = f64::from(capacity);
+        let min_tier = min_tier.max(0.0);
+        let max_tier = max_tier.max(min_tier);
+        let offset = if (max_tier * requested).round() > cap {
+            (min_tier - 1.0).max(0.0)
+        } else {
+            0.0
+        };
+        let span = (max_tier - offset).max(1.0);
+        let mut step = requested.min(cap / span);
+        if requested >= 1.0 && step >= 1.0 && step < requested {
+            step = step.floor();
+        }
+        Self { offset, step, capacity }
     }
-    if scale < 1.0 {
-        let wanted = compression.compress_meters(metres);
-        return (wanted.max(1).min(limit), wanted > limit);
+
+    fn depth(self, tier: f64) -> u16 {
+        ((tier - self.offset).max(0.0) * self.step)
+            .round()
+            .clamp(1.0, f64::from(self.capacity)) as u16
     }
-    let tier = base.max(0.0).round();
-    let wanted = (tier * scale).round();
-    // Choose the largest whole shelf that fits, instead of making a partial
-    // final shelf at the bedrock limit.
-    let mut max_tier = (f64::from(limit) / scale).floor();
-    if ((max_tier + 1.0) * scale).round() <= f64::from(limit) {
-        max_tier += 1.0;
+}
+
+/// Quantize in source units, never after the vertical exaggeration.
+/// Linear mode uses true integer-metre tiers. The ordinary nonlinear
+/// mode at scale <= 1 retains the compressed-depth mapping.
+fn source_tier(metres: f32, compression: DepthCompression) -> f64 {
+    match compression {
+        DepthCompression::Linear { .. } => f64::from(metres).max(0.0).round(),
+        DepthCompression::Nonlinear { params, .. } => params.unrounded_blocks(metres).max(0.0),
     }
-    let actual = (tier.min(max_tier) * scale).round().max(1.0) as u16;
-    (actual.min(limit), wanted > f64::from(limit))
 }
 
 /// Original sample positions -> compact IDW -> coast constraint -> unrestricted
@@ -1170,15 +1196,28 @@ fn apply_coastal_bathymetry(
                 }
                 true
             };
-            if let Some((m, r)) = bathymetry.direct_depth(x, z, visible) {
+            let mut visible = visible;
+            let local = bathymetry.direct_depth(x, z, &mut visible);
+            // Long-range interpolation is evaluated at sparse anchors only,
+            // avoiding millions of wide spatial-index queries. Those anchors
+            // participate in the same water-only gap propagation as local data.
+            let anchor_stride = (direct.spacing / 8.0).round().max(1.0) as usize;
+            let sample = local.or_else(|| {
+                if (i % w) % anchor_stride == 0 && (i / w) % anchor_stride == 0 {
+                    bathymetry.direct_depth_with_radius(x, z, 8, &mut visible)
+                } else {
+                    None
+                }
+            });
+            if let Some((m, r)) = sample {
                 let coast = f64::from(shore[i]);
                 let factor = if r < 1e-6 || shore[i] == u32::MAX {
                     1.0
                 } else {
-                    coast / (coast + r)
+                    (coast / r.min(direct.spacing).max(1.0)).clamp(0.0, 1.0)
                 };
                 *value = (f64::from(m) * factor) as f32;
-                *estimated = factor < 0.999;
+                *estimated = factor < 0.999 || local.is_none();
             }
         },
     );
@@ -1196,29 +1235,25 @@ fn apply_coastal_bathymetry(
     );
     let capacity = (crate::ground::BATHYMETRY_SEA_LEVEL_Y - terrain_floor_y().max(min_y()) - 1)
         .clamp(1, MAX_WATER_DEPTH) as u16;
-    let mut result = vec![0u16; total];
     let mut extended = 0usize;
     let mut synthetic = 0usize;
     let mut inland_legacy = 0usize;
-    let mut clipped = 0usize;
-    let mut max_depth = 0u16;
-    let mut min_depth = u16::MAX;
     let datum = crate::ground::BATHYMETRY_SEA_LEVEL_Y;
+    // Keep the unquantized source buffer immutable while extrapolating.
+    let mut metres_field = vec![f32::NAN; total];
     for i in 0..total {
         if mask[i] != 2 {
             continue;
         }
         let metres = if distance[i] == u32::MAX {
-            // Unconnected components have no source constraint. Do not pass
-            // depths across land or excavate elevated inland lakes. For
-            // sea-level components explicitly estimate a 0..5m coastal
-            // profile; this is NOT measured J-EGG500 terrain.
             let (x, z) = position(i);
             let coord = XZPoint::new(x - off_x, z - off_z);
             if (ground.water_level(coord) - datum).abs() > 2 {
                 inland_legacy += 1;
                 continue;
             }
+            // No source-connected observation exists: keep an explicitly
+            // synthetic coastal estimate, not a claim of measured relief.
             synthetic += 1;
             if shore[i] == u32::MAX {
                 5.0
@@ -1230,8 +1265,6 @@ fn apply_coastal_bathymetry(
             let mut m = source[seed];
             if distance[i] > 0 {
                 extended += 1;
-                // Inherit the closest water-connected source. Taper only
-                // towards a nearer coastline, never towards legacy depth.
                 if shore[i] == 0 {
                     m = 0.0;
                 } else if shore[i] < shore[seed] && shore[seed] > 0
@@ -1242,24 +1275,70 @@ fn apply_coastal_bathymetry(
             }
             m
         };
-        let (depth, limited) = shelf_depth(metres, compression, capacity);
-        clipped += usize::from(limited);
-        result[i] = depth;
-        min_depth = min_depth.min(depth);
-        max_depth = max_depth.max(depth);
+        metres_field[i] = metres;
     }
+    drop(source);
+    drop(distance);
+    drop(origin);
+    drop(shore);
+    drop(mask);
+    let (requested, capacity) = match compression {
+        DepthCompression::Linear { scale, max_blocks } => (scale, capacity.min(max_blocks)),
+        DepthCompression::Nonlinear { scale, .. } => (scale, capacity),
+    };
+    let mut min_m = f32::INFINITY;
+    let mut max_m = f32::NEG_INFINITY;
+    let mut min_tier = f64::INFINITY;
+    let mut max_tier = f64::NEG_INFINITY;
+    for &m in &metres_field {
+        if m.is_finite() {
+            min_m = min_m.min(m);
+            max_m = max_m.max(m);
+            let tier = source_tier(m, compression);
+            min_tier = min_tier.min(tier);
+            max_tier = max_tier.max(tier);
+        }
+    }
+    let mut result = vec![0u16; total];
     let applied = water.saturating_sub(inland_legacy);
-    if applied == 0 {
-        min_depth = 0;
+    if applied == 0 || !min_tier.is_finite() {
+        eprintln!("Warning: J-EGG500 shelves: no sea depths to map");
+        return;
     }
+    // Keep the requested step whenever it fits. If the entire span cannot
+    // fit, a smaller global step retains relief instead of a flat floor.
+    let profile = ShelfProfile::new(min_tier, max_tier, requested, capacity);
+    let mut histogram = std::collections::BTreeMap::<u16, usize>::new();
+    for (i, m) in metres_field.into_iter().enumerate() {
+        if !m.is_finite() {
+            continue;
+        }
+        let depth = if requested < 1.0 {
+            // Shrinking mode retains sub-metre depth resolution.
+            compression.compress_meters(m).max(1).min(capacity.max(1))
+        } else {
+            profile.depth(source_tier(m, compression))
+        };
+        result[i] = depth;
+        *histogram.entry(depth).or_default() += 1;
+    }
+    let min_depth = histogram.keys().next().copied().unwrap_or(0);
+    let max_depth = histogram.keys().next_back().copied().unwrap_or(0);
     eprintln!(
-        "J-EGG500 shelves: water={water}, applied={applied}, source-supported={support}, coast-estimated={shore_estimated}, gap-extended={extended}, synthetic-sea={synthetic}, inland-legacy={inland_legacy}, floor-clipped={clipped}, final={min_depth}..{max_depth} blocks; extrapolated/synthetic depths are estimates"
+        "J-EGG500 shelves v8: water={water}, applied={applied}, source-supported={support}, coast/long-range-estimated={shore_estimated}, gap-extended={extended}, synthetic-sea={synthetic}, inland-legacy={inland_legacy}, source-metres={min_m:.3}..{max_m:.3}, source-tiers={min_tier:.1}..{max_tier:.1}, requested-step={requested:.3}, effective-step={:.3}, offset-tiers={:.1}, capacity={capacity}, final={min_depth}..{max_depth} blocks, distinct-shelves={}",
+        profile.step, profile.offset, histogram.len()
     );
-    if clipped > 0 {
-        eprintln!("Warning: shelf depth exceeds world capacity={capacity}; complete shelves only. Enable extended Java height or reduce the multiplier.");
+    if requested >= 1.0 && (profile.step + 1e-9 < requested || profile.offset > 0.0) {
+        eprintln!("Warning: J-EGG500 vertical range fitted globally to preserve relief; enable extended Java height to retain absolute depths and requested shelf spacing.");
+    }
+    if histogram.len() <= 1 {
+        eprintln!("Warning: J-EGG500 final field is flat: inspect source-metres, source-tiers, and capacity. Missing source relief cannot be reconstructed as measured data.");
     }
     if synthetic > 0 {
-        eprintln!("Warning: {synthetic} sea-level cells belong to components without source support; synthetic coastal profile used.");
+        eprintln!("Warning: {synthetic} sea-level cells have no connected source support; synthetic coastal profile used.");
+    }
+    if histogram.len() <= 32 {
+        eprintln!("J-EGG500 shelf histogram (depth blocks: cells): {histogram:?}");
     }
     field.bathymetry_depth_blocks = Some(result);
 }
@@ -2013,17 +2092,41 @@ mod tests {
     fn shelf_quantizes_before_scaling() {
         for scale in [5.0, 10.0, 20.0, 50.0] {
             let c = DepthCompression::linear_with_scale(scale);
+            let profile = ShelfProfile::new(1.0, 7.0, scale, 2094);
             for depth in [1.1, 1.4, 1.6, 2.2, 3.0, 5.0, 6.0] {
-                let (actual, clipped) = shelf_depth(depth, c, 2094);
-                assert_eq!(actual, (f64::from(depth).round() * scale) as u16);
-                assert!(!clipped);
+                assert_eq!(profile.depth(source_tier(depth, c)),
+                    (f64::from(depth).round() * scale) as u16);
             }
         }
-        let c = DepthCompression::linear_with_scale(20.0);
-        assert_eq!(shelf_depth(0.1, c, 2094), (1, false));
-        assert_eq!(shelf_depth(6.0, c, 126), (120, false));
-        assert_eq!(shelf_depth(7.0, c, 126), (120, true));
-        assert_eq!(shelf_depth(10.0, c, 2094), (200, false));
+    }
+
+    #[test]
+    fn shelf_global_fit_does_not_flatten_deep_observations() {
+        let profile = ShelfProfile::new(10.0, 15.0, 20.0, 126);
+        assert_eq!(profile.step, 20.0);
+        assert_eq!(profile.depth(10.0), 20);
+        assert_eq!(profile.depth(15.0), 120);
+        let profile = ShelfProfile::new(2.0, 19.0, 20.0, 126);
+        assert!(profile.step >= 1.0 && profile.step < 20.0);
+        assert!(profile.depth(2.0) < profile.depth(10.0));
+        assert!(profile.depth(10.0) < profile.depth(19.0));
+        let profile = ShelfProfile::new(0.0, 19.0, 20.0, 2094);
+        assert_eq!(profile.depth(0.0), 1);
+        assert_eq!(profile.depth(5.0), 100);
+        assert_eq!(profile.depth(6.0), 120);
+        assert_eq!(profile.depth(19.0), 380);
+    }
+
+    #[test]
+    fn wider_source_support_recovers_multiple_offshore_points() {
+        let grid = BathymetryGrid::new(vec![f32::NAN], 1, 1, 0, 0, 500)
+            .unwrap()
+            .with_source_points([(1500, 0, 5.0), (2500, 0, 15.0)], 500.0);
+        assert!(grid.direct_depth(0, 0, |_, _| true).is_none());
+        let a = grid.direct_depth_with_radius(0, 0, 8, |_, _| true).unwrap().0;
+        let b = grid.direct_depth_with_radius(500, 0, 8, |_, _| true).unwrap().0;
+        assert!(a > 5.0 && a < 15.0 && b > 5.0 && b < 15.0);
+        assert_ne!(a, b);
     }
 
     #[test]

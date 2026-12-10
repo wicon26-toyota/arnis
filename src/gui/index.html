@@ -396,7 +396,7 @@
         <div class="settings-row">
           <label for="linear-water-depth-toggle">
             <span data-localize="linear_water_depth">Linear Water Depth (1 m = 1 block)</span>
-            <span class="tooltip-icon" data-tooltip="Map J-EGG500 depth at 1 metre per block instead of logarithmic compression. Deep water saturates at 255 blocks or the world floor.">?</span>
+            <span class="tooltip-icon" data-tooltip="Use actual metre depths instead of logarithmic compression. Factors greater than 1 automatically use real-metre shelves. Extended height is recommended for large multipliers.">?</span>
           </label>
           <div class="settings-control">
             <input type="checkbox" id="linear-water-depth-toggle" name="linear-water-depth-toggle">
@@ -407,7 +407,7 @@
         <div class="settings-row">
           <label for="water-depth-scale-input">
             <span data-localize="water_depth_scale">Water Depth Scale</span>
-            <span class="tooltip-icon" data-tooltip="For factors of 1 or greater, depth is rounded before multiplying. Linear mode makes one-metre J-EGG500 depth bands into shelves of the selected height. Nonlinear mode makes shelves in compressed-depth units. Complete shelves are clipped at the world floor; enable extended Java height for deep water.">?</span>
+            <span class="tooltip-icon" data-tooltip="Factors greater than 1 use actual one-metre depth bands, even when Linear Water Depth is off. Whole-field vertical fitting preserves relief if the requested scale cannot fit. Enable extended Java height to retain the requested shelf height and absolute water depth.">?</span>
           </label>
           <div class="settings-control">
             <input type="number" id="water-depth-scale-input" name="water-depth-scale-input" min="0.1" max="50.0" step="0.1" value="1.0">
