@@ -45,6 +45,7 @@ window.addEventListener("DOMContentLoaded", async () => {
   registerMessageEvent();
   window.startGeneration = startGeneration;
   setupProgressListener();
+  const localizationPromise = getLocalization();
   await initSavePath();
   initSettings();
   initVoxyLightingCoupling();
@@ -57,12 +58,16 @@ window.addEventListener("DOMContentLoaded", async () => {
   initClearCacheButton();
   initTooltips();
   handleBboxInput();
-  const localization = await getLocalization();
+  const localization = await localizationPromise;
   await applyLocalization(localization);
   updateFormatToggleUI(selectedWorldFormat);
   initFooter();
   initEasterEggs();
-  checkForUpdates();
+  if (typeof requestIdleCallback === "function") {
+    requestIdleCallback(() => checkForUpdates(), { timeout: 2000 });
+  } else {
+    setTimeout(() => checkForUpdates(), 100);
+  }
 });
 
 // Expose language functions to window for use by language-selector.js

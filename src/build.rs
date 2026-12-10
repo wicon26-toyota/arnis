@@ -28,11 +28,11 @@ fn emit_build_hash() {
 
     println!("cargo:rustc-env=ARNIS_BUILD_HASH={hash}");
 
-    // Rebuild when the checked-out commit or the staged tree changes.
-    for path in [".git/HEAD", ".git/index"] {
-        if std::path::Path::new(path).exists() {
-            println!("cargo:rerun-if-changed={path}");
-        }
+    // Rebuild when the checked-out commit changes.
+    // Avoid watching `.git/index` so staging files with `git add` does not
+    // trigger a full recompile and relink of the entire binary.
+    if std::path::Path::new(".git/HEAD").exists() {
+        println!("cargo:rerun-if-changed=.git/HEAD");
     }
 }
 
